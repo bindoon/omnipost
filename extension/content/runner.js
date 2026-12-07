@@ -17,34 +17,25 @@ import { pageRole } from "../shared/target.js";
   function D() {
     return docOverride || document;
   }
-  // 视频号诱饵：真实表单在 shadow DOM 里的 micro iframe 中，旧版 background
-  // 的 frame 探测（file input / 表单特征）找不到它，会把任务误发给空壳
-  // micro frame（SPA 路由中随时被销毁）。主 frame 是唯一稳定执行环境，
-  // 这里预置隐藏诱饵让探测固定选中主 frame，由主 frame 的 runner 接管全流程。
-  try {
-    if (
-      window.top === window &&
-      location.origin === "https://channels.weixin.qq.com" &&
-      location.pathname === "/platform/post/create" &&
-      !document.getElementById("__omnipost_decoy__")
-    ) {
-      const box = document.createElement("div");
-      box.id = "__omnipost_decoy__";
-      box.style.cssText =
-        "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;overflow:hidden;opacity:0;pointer-events:none;";
-      box.innerHTML =
-        '<input type="file" accept="video/mp4,video/*" aria-hidden="true" tabindex="-1">' +
-        '<div data-placeholder="添加描述"></div>' +
-        '<input placeholder="短标题，概括一下最有信息量的部分">';
-      (document.body || document.documentElement).appendChild(box);
+  const topWin = () => globalThis.window?.top || globalThis.window || null;
+  const topDoc = () => {
+    try {
+      return topWin()?.document || document;
+    } catch {
+      return document;
     }
+  };
+  const isDecoy = (el) => Boolean(el?.closest?.("#__omnipost_decoy__"));
+  // Clean up any stale decoy element left from older extension versions.
+  try {
+    document.getElementById("__omnipost_decoy__")?.remove();
   } catch {}
   const norm = (s) =>
     String(s || "")
       .replace(/\s+/g, " ")
       .trim();
   const visible = (el) => {
-    if (!el) return false;
+    if (!el || isDecoy(el)) return false;
     const r = el.getBoundingClientRect(),
       s = getComputedStyle(el);
     return (
@@ -286,28 +277,41 @@ import { pageRole } from "../shared/target.js";
   function channelsTitle() {
     return (
       channelsEditor("短标题") ||
-      field(
+      queryAll(
         '.short-title-wrap input, input[placeholder*="短标题"], input[placeholder*="概括视频"]',
-      )
+      ).find(visible) ||
+      null
     );
   }
-  // 视频号：直接打开 /platform/post/create 时 micro 表单 iframe 是空壳，
-  // 必须在首页 post-card 里点「发表视频」才会挂载真实表单。
-  // micro iframe 藏在 shadow DOM 里：定位一律走 queryAll（已穿透
-  // shadowRoot 与嵌套 iframe），不要用裸 querySelectorAll。
-  const isDecoy = (el) => Boolean(el?.closest?.("#__omnipost_decoy__"));
+  // 视频号：直接打开 /platform/post/create 时 micro 表单 iframe 可能是空壳，
+  // 若当前文档或子 iframe/shadow DOM 已挂载真实表单或视频上传控件则直接复用，
+  // 否则回首页在 post-card 里点「发表视频」触发挂载。
   function channelsFormDoc() {
-    for (const f of queryAll("iframe", window.top?.document || document)) {
+    const rootDoc = topDoc();
+    for (const f of queryAll("iframe", rootDoc)) {
       try {
         const doc = f.contentDocument;
-        if (doc?.body && /定时发表/.test(doc.body.innerText || "")) return doc;
+        if (
+          doc?.body &&
+          (/定时发表|视频描述|短标题|添加描述/.test(doc.body.innerText || "") ||
+            queryAll(
+              'input[type=file][accept*="video"], input[type=file][accept*="mp4"]',
+              doc,
+            ).some((el) => !isDecoy(el) && !el.disabled))
+        )
+          return doc;
       } catch {}
     }
+    const directInput = queryAll(
+      'input[type=file][accept*="video"], input[type=file][accept*="mp4"]',
+      document,
+    ).find((el) => !isDecoy(el) && !el.disabled);
+    if (directInput) return directInput.ownerDocument || document;
     return null;
   }
   // 「发表视频」按钮位于首页的 post-card iframe 里（submit.mjs 已验证）。
   function channelsFindPublish() {
-    const hits = queryAll("button", window.top?.document || document).filter(
+    const hits = queryAll("button", topDoc()).filter(
       (b) => !isDecoy(b) && (b.textContent || "").trim().includes("发表视频"),
     );
     return (
@@ -322,11 +326,10 @@ import { pageRole } from "../shared/target.js";
         await status(task, "filling", "引导: " + msg);
       } catch {}
     };
-    const top =
-      window.top && window.top !== window ? window.top.document : document;
+    const top = topDoc();
     await diag(
       "topFrame=" +
-        (window.top === window) +
+        (topWin() === globalThis.window) +
         " self=" +
         location.pathname.slice(-30),
     );
@@ -405,11 +408,7 @@ import { pageRole } from "../shared/target.js";
       timeout,
     ).catch(async (error) => {
       const micro = (D().body?.innerText || "").replace(/\s+/g, " ").slice(0, 220);
-      const topText = (
-        (window.top && window.top !== window
-          ? window.top.document.body?.innerText
-          : document.body?.innerText) || ""
-      )
+      const topText = (topDoc().body?.innerText || "")
         .replace(/\s+/g, " ")
         .slice(0, 220);
       attention(
@@ -2667,7 +2666,7 @@ import { pageRole } from "../shared/target.js";
     // 避免日历面板渲染在别的文档里时找不到。
     let root = document;
     try {
-      if (window.top?.document?.body) root = window.top.document;
+      if (topDoc()?.body) root = topDoc();
     } catch {}
     const leaves = (top, label) =>
       queryAll(
@@ -3646,7 +3645,7 @@ import { pageRole } from "../shared/target.js";
       const formDoc = await bootstrapChannelsEditor(task).catch(() => null);
       docOverride = formDoc || document;
       try {
-        const top = window.top?.document;
+        const top = topDoc();
         const frames = top
           ? queryAll("iframe", top)
               .slice(0, 8)
@@ -3678,7 +3677,7 @@ import { pageRole } from "../shared/target.js";
         () => {
           // queryAll 已穿透 shadow DOM 与嵌套 iframe：直接从主文档全局搜，
           // 排除诱饵控件；找到后把 docOverride 指到真实表单文档。
-          for (const d of [document, window.top?.document]) {
+          for (const d of [document, topDoc()]) {
             if (!d?.body) continue;
             const inputs = queryAll(
               'input[type=file][accept*="video"], input[type=file][accept*="mp4"], input[type=file]',
@@ -3991,6 +3990,10 @@ import { pageRole } from "../shared/target.js";
     );
   }
   chrome.runtime.onMessage.addListener((message, sender, reply) => {
+    if (message?.type === "PING") {
+      reply({ ok: true, href: location.href });
+      return false;
+    }
     if (message?.type === "ARM_COVER" || message?.type === "PLACE_COVER") {
       const run =
         message.type === "ARM_COVER"
@@ -4004,7 +4007,23 @@ import { pageRole } from "../shared/target.js";
     if (message?.type !== "RUN_DRAFT") return false;
     const task = message.task;
     const platform = PLATFORMS[task.platform];
-    if (!platform || new URL(platform.url).origin !== location.origin) {
+    // 平台编辑器可能挂在跨子域的 iframe 里（小红书/视频号等），runner 会被
+    // 注入到承载表单的 frame；此时 location.origin 不等于配置的 origin。
+    // 用注册域 + 目标 origin 双重匹配，避免把同源子域/iframe 误判为错平台。
+    const hereOrigin = location.origin;
+    const expectedOrigin = platform ? new URL(platform.url).origin : "";
+    const registrable = (host) => {
+      const parts = String(host || "").split(".");
+      return parts.length >= 2 ? parts.slice(-2).join(".") : String(host || "");
+    };
+    const hereHost = location.hostname;
+    const expectedHost = platform ? new URL(platform.url).hostname : "";
+    const sameSite =
+      hereOrigin === expectedOrigin ||
+      (expectedHost &&
+        (hereHost === expectedHost ||
+          registrable(hereHost) === registrable(expectedHost)));
+    if (!platform || !sameSite) {
       reply({ ok: false, error: "当前页面与目标平台不匹配" });
       return false;
     }

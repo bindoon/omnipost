@@ -152,11 +152,18 @@ async function main() {
   const opts = options(process.argv.slice(2));
   const [command, arg, platform] = opts._;
   if (command === "serve") {
-    const b = await startBridge({ port: Number(opts.port || 4318), dataDir });
+    const b = await startBridge({
+      port: Number(opts.port || 4318),
+      dataDir,
+      ...(opts.token ? { token: opts.token } : {}),
+    });
     console.log(
       JSON.stringify({
         ok: true,
         url: "http://127.0.0.1:" + b.port,
+        webUrl: b.webUrl,
+        mcpUrl: b.mcpUrl,
+        authRequired: Boolean(b.token),
         configFile: b.configFile,
         mode: "draft",
       }),
@@ -167,9 +174,13 @@ async function main() {
     });
     return;
   }
+  if (command === "mcp") {
+    const { runStdioMcp } = await import("./bridge/mcp-stdio.mjs");
+    return runStdioMcp(opts, dataDir);
+  }
   if (!command || command === "help") {
     console.log(
-      "omnipost serve | pair | doctor | draft file.md --platforms wechat,xiaohongshu,x | video file.mp4 --title 标题 --platforms xiaohongshu,x,channels,douyin,bilibili,youtube,instagram,tiktok | status ID | list | retry ID PLATFORM | open ID PLATFORM | iphone --help\n--stage 仅交接到插件，等待当前页填充。--cover-landscape / --cover-portrait 保存横竖封面。默认只生成草稿。--overrides JSON 可逐平台调整 title/description/tags。小红书、抖音、视频号正文不要放链接或微信号。--full 输出完整任务。",
+      "omnipost serve | mcp | doctor | draft file.md --platforms wechat,xiaohongshu,x | video file.mp4 --title 标题 --platforms xiaohongshu,x,channels,douyin,bilibili,youtube,instagram,tiktok | status ID | list | retry ID PLATFORM | open ID PLATFORM | iphone --help\n本地服务启动后同时提供标准 MCP 接口（/mcp），也可用 omnipost mcp 作为 stdio 入口。本地默认免令牌。--stage 仅交接到插件，等待当前页填充。--cover-landscape / --cover-portrait 保存横竖封面。默认只生成草稿。--overrides JSON 可逐平台调整 title/description/tags。--full 输出完整任务。",
     );
     if (X_REPLY_ENABLED)
       console.log(
@@ -186,21 +197,26 @@ async function main() {
   }
   if (command === "x-reply" && !X_REPLY_ENABLED)
     throw new Error("X 回复暂时关闭");
-  const config = JSON.parse(
-    await fs.readFile(path.join(dataDir, "config.json"), "utf8"),
-  );
+  let config = { port: 4318 };
+  try {
+    config = JSON.parse(
+      await fs.readFile(path.join(dataDir, "config.json"), "utf8"),
+    );
+  } catch {}
+  const token = process.env.OMNIPOST_TOKEN || config.token || "";
   if (command === "pair") {
-    console.log(config.token);
+    console.log(
+      token || "本地模式默认免令牌，直接启动 omnipost serve 即可自动连接。",
+    );
     return;
   }
-  const root = "http://127.0.0.1:" + config.port;
+  const root = "http://127.0.0.1:" + (opts.port || config.port || 4318);
   async function request(route, method = "GET", body) {
+    const headers = { "Content-Type": "application/json" };
+    if (token) headers.Authorization = "Bearer " + token;
     const r = await fetch(root + route, {
       method,
-      headers: {
-        Authorization: "Bearer " + config.token,
-        "Content-Type": "application/json",
-      },
+      headers,
       body: body ? JSON.stringify(body) : undefined,
     });
     const value = await r.json();

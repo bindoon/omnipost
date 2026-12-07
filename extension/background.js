@@ -102,12 +102,16 @@ async function waitTab(tabId, editorPlatform) {
   throw new Error("平台页面加载超时");
 }
 function withTimeout(promise, ms, label) {
+  let timer;
   return Promise.race([
     Promise.resolve(promise),
-    new Promise((_, reject) =>
-      setTimeout(() => reject(new Error(label + "超时(" + ms / 1000 + "s)")), ms),
-    ),
-  ]);
+    new Promise((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(label + "超时(" + ms / 1000 + "s)")),
+        ms,
+      );
+    }),
+  ]).finally(() => globalThis.clearTimeout?.(timer));
 }
 // 视频号的发布表单挂在 micro/content/post/create 的子 iframe 里；
 // 上传控件可能挂在别的 frame：优先找含 video accept 的 file input，
@@ -190,17 +194,20 @@ async function runPlatform(task, platform, targetTab) {
       requiresEditorDocument ? platform : undefined,
     );
     tab = ready.tab;
+    const target = await editorFrameId(tab.id, platform);
+    const injectTarget = ready.documentId
+      ? { tabId: tab.id, documentIds: [ready.documentId] }
+      : target?.frameId !== undefined
+        ? { tabId: tab.id, frameIds: [target.frameId] }
+        : { tabId: tab.id, allFrames: true };
     await withTimeout(
       chrome.scripting.executeScript({
-        target: ready.documentId
-          ? { tabId: tab.id, documentIds: [ready.documentId] }
-          : { tabId: tab.id, allFrames: true },
+        target: injectTarget,
         files: ["content/runner.js"],
       }),
       20000,
       "注入内容脚本",
     );
-    const target = await editorFrameId(tab.id, platform);
     if (target?.diag)
       await patch(task.id, platform, {
         message: "定位表单 frame：" + target.diag.slice(0, 200),
@@ -211,14 +218,39 @@ async function runPlatform(task, platform, targetTab) {
       ? { documentId: ready.documentId }
       : {};
     if (target?.frameId !== undefined) messageTarget.frameId = target.frameId;
-    const response = await chrome.tabs.sendMessage(
-      tab.id,
-      {
-        type: "RUN_DRAFT",
-        task: { ...forPlatform(task, platform), fillOnly: Boolean(targetTab) },
-      },
-      messageTarget,
-    );
+    const payload = {
+      type: "RUN_DRAFT",
+      task: { ...forPlatform(task, platform), fillOnly: Boolean(targetTab) },
+    };
+    let response;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const sendOptions =
+          attempt === 2 && !ready.documentId && messageTarget.frameId !== undefined
+            ? {}
+            : messageTarget;
+        response = await chrome.tabs.sendMessage(tab.id, payload, sendOptions);
+        break;
+      } catch (sendError) {
+        const noReceiver =
+          /Could not establish connection|Receiving end does not exist/i.test(
+            sendError?.message || "",
+          );
+        if (!noReceiver || attempt === 2) throw sendError;
+        await sleep(350);
+        await withTimeout(
+          chrome.scripting.executeScript({
+            target:
+              attempt === 1 && !ready.documentId
+                ? { tabId: tab.id, allFrames: true }
+                : injectTarget,
+            files: ["content/runner.js"],
+          }),
+          20000,
+          "重新注入内容脚本",
+        );
+      }
+    }
     if (!response?.ok)
       throw new Error(response?.error || "平台适配器未返回结果");
     const current = await get("jobs", task.id);
@@ -353,23 +385,30 @@ async function runTask(
     await announce();
   }
 }
+const DEFAULT_BRIDGE_URL = "http://127.0.0.1:4318";
 function endpoint(value) {
-  const url = new URL(value);
+  const url = new URL(value || DEFAULT_BRIDGE_URL);
   if (
     url.protocol !== "http:" ||
     url.hostname !== "127.0.0.1" ||
     url.username ||
     url.password
   )
-    throw new Error("AI服务必须是本机 http://127.0.0.1 地址");
+    throw new Error("本地服务必须是本机 http://127.0.0.1 地址");
   return url.origin;
+}
+function bridgeHeaders(config) {
+  return config?.token ? { Authorization: "Bearer " + config.token } : {};
 }
 function bridgeOpen() {
   return authenticated && socket?.readyState === WebSocket.OPEN;
 }
 async function loadBridgeConfig() {
   const { bridgeConfig } = await chrome.storage.local.get("bridgeConfig");
-  return bridgeConfig?.url && bridgeConfig?.token ? bridgeConfig : null;
+  return {
+    url: bridgeConfig?.url || DEFAULT_BRIDGE_URL,
+    token: bridgeConfig?.token || "",
+  };
 }
 function scheduleRetry() {
   clearTimeout(retryTimer);
@@ -385,15 +424,16 @@ function scheduleRetry() {
 }
 function connectSerialized(config) {
   const run = connectTail.then(async () => {
-    const root = endpoint(config.url);
+    const root = endpoint(config?.url);
+    const token = String(config?.token || "").trim();
     if (
       bridgeOpen() &&
       socket.url === root.replace("http:", "ws:") + "/worker"
     ) {
       const saved = await loadBridgeConfig();
-      if (saved?.token === config.token) return;
+      if ((saved.token || "") === token) return;
     }
-    await connect(config);
+    await connect({ url: root, token });
   });
   connectTail = run.catch(() => {});
   return run;
@@ -402,7 +442,6 @@ async function ensureConnected() {
   clearTimeout(retryTimer);
   if (bridgeOpen()) return true;
   const config = await loadBridgeConfig();
-  if (!config) return false;
   try {
     await connectSerialized(config);
     return bridgeOpen();
@@ -420,8 +459,7 @@ function retryBridge() {
 async function bridgeAssetChunk(config, jobId, assetId, index) {
   const url =
     endpoint(config.url) + `/jobs/${jobId}/assets/${assetId}?chunk=${index}`;
-  const run = () =>
-    fetch(url, { headers: { Authorization: "Bearer " + config.token } });
+  const run = () => fetch(url, { headers: bridgeHeaders(config) });
   try {
     return await run();
   } catch {
@@ -482,11 +520,12 @@ async function replaceOpenVideo(request) {
   return replaceVideoInTab(request.id, tabs[0].id, tabs[0].url, request);
 }
 async function connect(config) {
-  const root = endpoint(config.url);
-  if (!/^[a-f0-9]{64}$/.test(config.token))
+  const root = endpoint(config?.url);
+  const token = String(config?.token || "").trim();
+  if (token && !/^[a-f0-9]{64}$/.test(token))
     throw new Error("连接令牌格式不正确");
   await chrome.storage.local.set({
-    bridgeConfig: { url: root, token: config.token },
+    bridgeConfig: token ? { url: root, token } : { url: root },
   });
   authenticated = false;
   clearInterval(keepalive);
@@ -499,10 +538,11 @@ async function connect(config) {
     current.send(
       JSON.stringify({
         type: "hello",
-        token: config.token,
+        ...(token ? { token } : {}),
         worker: chrome.runtime.id,
         capabilities: [
           "manual-stage",
+          "open-ready-platform",
           "build-20261120-5",
           VIDEO_REPLACEMENT_CAPABILITY,
           NATIVE_SCHEDULE_CAPABILITY,
@@ -615,7 +655,7 @@ async function connect(config) {
   socket.onerror = () => {};
   await new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      reject(new Error("无法连接本地 AI 服务，请确认 serve 正在运行"));
+      reject(new Error("无法连接本地 Omnipost 服务，请确认 omnipost serve 正在运行"));
       if (socket === current) current.close();
     }, 5000);
     current.addEventListener(
@@ -634,7 +674,7 @@ async function connect(config) {
       "close",
       () => {
         clearTimeout(timer);
-        reject(new Error("AI连接被拒绝，请检查令牌或其他浏览器会话"));
+        reject(new Error("本地服务连接被拒绝，请检查是否已有其他浏览器会话在线"));
       },
       { once: true },
     );
@@ -690,18 +730,40 @@ async function openDraft(id, platform) {
       }
     } catch {}
   }
-  if (!r.draftUrl && !r.editorUrl) throw new Error("尚无草稿或编辑入口");
+  const stagedOpen =
+    !r.draftUrl &&
+    !r.editorUrl &&
+    (r.state === "ready" || isAssist(platform) || j.delivery === "manual");
+  const targetUrl = stagedOpen
+    ? await platformEditorUrl(platform, j.kind)
+    : r.draftUrl || r.editorUrl;
+  if (!targetUrl) throw new Error("尚无草稿或编辑入口");
   if (
-    new URL(r.draftUrl || r.editorUrl).origin !==
-    new URL(PLATFORMS[platform].url).origin
+    !stagedOpen &&
+    new URL(targetUrl).origin !== new URL(PLATFORMS[platform].url).origin
   )
     throw new Error("草稿链接与平台不符");
   const tab = await chrome.tabs.create({
-    url: r.draftUrl || r.editorUrl,
+    url: targetUrl,
     active: true,
   });
   r.tabId = tab.id;
   await save(j);
+  if (stagedOpen) {
+    if (chrome.storage?.session?.set)
+      await chrome.storage.session.set({
+        ["panelFocus." + tab.id]: { jobId: id, platform },
+      });
+    const path =
+      "panel.html?tabId=" + tab.id + "&focus=" + encodeURIComponent(id);
+    chrome.sidePanel
+      ?.setOptions({ tabId: tab.id, path, enabled: true })
+      .catch(() => {});
+    try {
+      await chrome.sidePanel?.open({ tabId: tab.id });
+    } catch {}
+    return;
+  }
   if (platform === "xiaohongshu" || (platform === "x" && j.kind === "video")) {
     await resumePlatform(tab.id, j, platform);
   }
@@ -792,14 +854,13 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       )
         throw new Error("分片序号无效");
       if (j.bridgeJob) {
-        const { bridgeConfig: c } =
-          await chrome.storage.local.get("bridgeConfig");
+        const c = await loadBridgeConfig();
         const response = await fetch(
           endpoint(c.url) + `/jobs/${j.id}/assets/${a.id}?chunk=${index}`,
-          { headers: { Authorization: "Bearer " + c.token } },
+          { headers: bridgeHeaders(c) },
         );
         const v = await response.json();
-        if (!response.ok) throw new Error(v.error || "读取AI素材失败");
+        if (!response.ok) throw new Error(v.error || "读取本地素材失败");
         return { ok: true, chunk: v.chunk };
       }
       return { ok: true, chunk: await fileChunk(a.id, index) };
@@ -912,17 +973,14 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
         throw new Error("这条内容正在填入页面，完成后再删除");
       if (j.bridgeJob) {
         try {
-          const { bridgeConfig: c } =
-            await chrome.storage.local.get("bridgeConfig");
-          if (c?.url && c?.token) {
-            const response = await fetch(endpoint(c.url) + "/jobs/" + j.id, {
-              method: "DELETE",
-              headers: { Authorization: "Bearer " + c.token },
-            });
-            if (response.status === 409) {
-              const v = await response.json().catch(() => ({}));
-              throw new Error(v.error || "这条草稿正在交接，完成后再删除");
-            }
+          const c = await loadBridgeConfig();
+          const response = await fetch(endpoint(c.url) + "/jobs/" + j.id, {
+            method: "DELETE",
+            headers: bridgeHeaders(c),
+          });
+          if (response.status === 409) {
+            const v = await response.json().catch(() => ({}));
+            throw new Error(v.error || "这条草稿正在交接，完成后再删除");
           }
         } catch (e) {
           if (e.message?.includes("交接") || e.message?.includes("填入"))
@@ -942,22 +1000,20 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       return { ok: true };
     }
     if (message.type === "STATE" || message.type === "ENSURE_BRIDGE") {
-      const saved = await loadBridgeConfig();
       if (message.type === "ENSURE_BRIDGE") await ensureConnected();
-      else if (saved && !bridgeOpen()) ensureConnected().catch(() => {});
+      else if (!bridgeOpen()) ensureConnected().catch(() => {});
       return {
         ok: true,
         jobs: message.type === "STATE" ? await all("jobs") : undefined,
-        bridge: { connected: bridgeOpen(), paired: Boolean(saved) },
+        bridge: { connected: bridgeOpen() },
       };
     }
     if (message.type === "VIDEO_FINGERPRINTS") {
       const config = await loadBridgeConfig();
-      if (!config) return { ok: true, fingerprints: [] };
       const response = await fetch(
         endpoint(config.url) + "/video-fingerprints",
         {
-          headers: { Authorization: "Bearer " + config.token },
+          headers: bridgeHeaders(config),
         },
       );
       if (!response.ok) throw new Error("桥接未返回视频指纹");
@@ -1087,12 +1143,11 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       const count = Math.max(1, Math.ceil(a.size / 1024 ** 2));
       const chunks = [];
       if (j.bridgeJob) {
-        const { bridgeConfig: c } =
-          await chrome.storage.local.get("bridgeConfig");
+        const c = await loadBridgeConfig();
         for (let i = 0; i < count; i++) {
           const response = await fetch(
             endpoint(c.url) + `/jobs/${j.id}/assets/${a.id}?chunk=${i}`,
-            { headers: { Authorization: "Bearer " + c.token } },
+            { headers: bridgeHeaders(c) },
           );
           if (!response.ok) throw new Error("无法读取封面");
           chunks.push((await response.json()).chunk);
@@ -1124,12 +1179,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       )
         throw new Error("预览只支持 32MB 以内、已保存在本机的图片或视频");
       if (j.bridgeJob) {
-        const { bridgeConfig: c } =
-          await chrome.storage.local.get("bridgeConfig");
-        if (!c?.url || !c?.token)
-          throw new Error(
-            "还没有连接令牌。运行一次 omnipost pair，把令牌粘贴到「连接 AI」。之后只要 omnipost serve 在运行就会自动连上。",
-          );
+        const c = await loadBridgeConfig();
         const chunks = [];
         for (let i = 0; i < Math.max(1, Math.ceil(a.size / 1024 ** 2)); i++) {
           let r;
@@ -1137,14 +1187,14 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
             r = await bridgeAssetChunk(c, j.id, a.id, i);
           } catch {
             throw new Error(
-              "视频已经在插件里。预览要读取交给插件时的源文件，请在项目目录运行 omnipost serve。令牌已保存，不用再配对。",
+              "视频已经在插件里。预览要读取交给插件时的源文件，请在项目目录运行 omnipost serve。",
             );
           }
           if (!r.ok)
             throw new Error(
               a.type?.startsWith("video/")
                 ? "读不到这条视频的源文件。请确认 omnipost serve 在运行，且原视频没有被改动或移走。"
-                : "无法读取封面，请确认桥接服务运行且源文件未变化",
+                : "无法读取封面，请确认本地服务运行且源文件未变化",
             );
           chunks.push((await r.json()).chunk);
         }
@@ -1182,12 +1232,8 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     }
     if (message.type === "CONNECT") {
       const saved = await loadBridgeConfig();
-      const token = String(message.token || "").trim() || saved?.token;
-      const url = String(message.url || "").trim() || saved?.url;
-      if (!token || !url)
-        throw new Error(
-          "还没有连接令牌。在终端运行一次 omnipost pair，把令牌粘贴到这里。保存后会自动连接，不用每次再配对。",
-        );
+      const token = String(message.token || "").trim() || saved.token;
+      const url = String(message.url || "").trim() || saved.url;
       await connectSerialized({ url, token });
       return { ok: true };
     }

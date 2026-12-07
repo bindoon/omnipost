@@ -10,6 +10,7 @@ import {
   isAssist,
   X_REPLY_ENABLED,
   shownMessage,
+  episodeGroupKey,
   groupVideoTasks,
   validSha256,
   videoFingerprintKey,
@@ -70,6 +71,9 @@ const seed = {
   tailorPlatform: "wechat",
   aiGenerated: false,
   jobId: null,
+  selectedVersions: {},
+  selectedCollection: "",
+  collectionQuery: "",
 };
 let state = { ...seed };
 const icons = {
@@ -131,15 +135,11 @@ function persist() {
   }, 300);
 }
 function connectionMarkup() {
-  const text = bridge.connected
-    ? "AI 已连接"
-    : bridge.paired
-      ? "正在连接 AI"
-      : "AI 未连接";
+  const text = bridge.connected ? "本地服务已连接" : "本地服务未启动";
   return `<i class="status-dot ${bridge.connected ? "online" : ""}"></i>${text}`;
 }
 function headerBar() {
-  return `<header class="top"><div class="brand"><span class="brand-mark">O</span><span>Omnipost</span><span class="top-label">PUBLISH, THEN REFINE.</span></div><div class="top-actions">${!extension ? '<span class="preview-mode">界面预览</span>' : ""}<button class="quiet" data-action="library">内容列表</button><span class="connection">${connectionMarkup()}</span><button class="quiet" data-action="settings">${icon("spark")} 连接 AI</button></div></header>`;
+  return `<header class="top"><div class="brand"><span class="brand-mark">O</span><span>Omnipost</span><span class="top-label">PUBLISH, THEN REFINE.</span></div><div class="top-actions">${!extension ? '<span class="preview-mode">界面预览</span>' : ""}<button class="quiet" data-action="library">内容列表</button><span class="connection" title="运行 omnipost serve 启动本地服务与 MCP 接口">${connectionMarkup()}</span></div></header>`;
 }
 function coverAsset(job) {
   const covers = (job?.assets || []).filter((a) => a.role?.startsWith("cover"));
@@ -244,7 +244,7 @@ function scheduleLabel(schedule) {
     ? `定时 ${schedule.at.slice(0, 16).replace("T", " ")}`
     : "";
 }
-function contentCard(j, variants = [j], nested = false) {
+function contentCard(j, variants = [j], nested = false, parentGroupKey = "") {
   const requested = [...new Set(variants.flatMap((v) => v.platforms))];
   const ids = [
     ...requested,
@@ -318,13 +318,22 @@ function contentCard(j, variants = [j], nested = false) {
   const summary = publishedIds.length
     ? `<p class="publish-line">已发布 ${publishedIds.map((id) => `<b>${esc(PLATFORMS[id].short)}</b>`).join(" ")}</p>`
     : "";
-  const tasks =
-    variants.length > 1
-      ? `<details class="history-list"><summary>同一视频的 ${variants.length} 个任务</summary>${variants.map((entry) => contentCard(entry, [entry], true)).join("")}</details>`
+  const groupKey = episodeGroupKey(j, videoFingerprints);
+  const otherVersions = !nested && variants.length > 1 ? variants.slice(1) : [];
+  const tasks = otherVersions.length
+    ? `<details class="history-list"><summary>同集其他版本 (${otherVersions.length} 个)</summary>${otherVersions.map((entry) => contentCard(entry, [entry], true, groupKey)).join("")}</details>`
+    : "";
+  const selectVersionButton =
+    nested && parentGroupKey
+      ? `<button class="primary" data-select-version="${esc(j.id)}" data-group-key="${esc(parentGroupKey)}">设为当前版本</button>`
       : "";
   const deleteButton =
     variants.length === 1
       ? `<button class="quiet danger" data-delete="${esc(j.id)}">删除</button>`
+      : "";
+  const activeTag =
+    !nested && variants.length > 1
+      ? `<span class="pill success" style="margin-left:8px;vertical-align:middle">当前选用 · 共 ${variants.length} 版</span>`
       : "";
   const titleTag = nested ? "h3" : "h2";
   const stamp = [
@@ -333,22 +342,99 @@ function contentCard(j, variants = [j], nested = false) {
   ]
     .filter(Boolean)
     .join(" · ");
-  return `<article class="${nested ? "job-card" : "content-card"}"><div class="card-head"><div class="card-title"><${titleTag}>${esc(j.title)}</${titleTag}><p class="saved">${esc(stamp)}</p>${summary}${checkLine(j)}</div><div class="card-actions"><button class="quiet" data-check="${esc(j.id)}">核对已发</button><button class="quiet" data-history="${esc(j.id)}">查看内容</button>${deleteButton}</div></div>${body}${tasks}</article>`;
+  return `<article class="${nested ? "job-card" : "content-card"}"><div class="card-head"><div class="card-title"><${titleTag}>${esc(j.title)}${activeTag}</${titleTag}><p class="saved">${esc(stamp)}</p>${summary}${checkLine(j)}</div><div class="card-actions">${selectVersionButton}<button class="quiet" data-check="${esc(j.id)}">核对已发</button><button class="quiet" data-history="${esc(j.id)}">查看内容</button>${deleteButton}</div></div>${body}${tasks}</article>`;
+}
+function inferCollectionName(variants = []) {
+  for (const v of variants) {
+    if (v?.schedule?.collection?.trim()) return v.schedule.collection.trim();
+    for (const o of Object.values(v?.overrides || {})) {
+      if (o?.collection?.trim()) return o.collection.trim();
+    }
+  }
+  const text = variants
+    .map((v) => `${v?.title || ""} ${v?.description || ""}`)
+    .join(" ");
+  if (
+    /金刚经|佛教|三教合一|三世观|一世、二世|小乘和大乘|佛陀|三时判教|破幻见真|般若/.test(
+      text,
+    )
+  ) {
+    return "金刚经：破幻见真";
+  }
+  if (
+    /人体的河流|经络|气血|肺经|大肠经|胃经|脾经|心经|小肠经|膀胱经|肾经|心包经|三焦经|胆经|肝经|督脉|任脉|营卫|虚与实|麻木与不仁|手足三阴三阳/.test(
+      text,
+    )
+  ) {
+    return "人体的河流：经络与气血";
+  }
+  return "未归类单集";
 }
 function libraryMain() {
   const kind = state.libraryKind === "article" ? "article" : "video";
   const list = jobs.filter((j) => j.kind === kind);
-  return `<main class="library ${kind === "article" ? "library-articles" : "library-videos"}">${currentView()}<div class="library-head"><div class="segmented" role="tablist" aria-label="内容类型"><button role="tab" data-library="video" aria-selected="${kind === "video"}" class="${kind === "video" ? "active" : ""}">视频</button><button role="tab" data-library="article" aria-selected="${kind === "article"}" class="${kind === "article" ? "active" : ""}">文章</button></div><button class="primary" data-action="compose">导入新内容</button></div>${
-    list.length
-      ? groupVideoTasks(list, videoFingerprints)
-          .map((group) => contentCard(group[0], group))
-          .join("")
-      : `<p class="library-empty">${kind === "video" ? "还没有视频。" : "还没有文章。"}导入一份，或让 AI 交接到这里。每条内容下面是各平台的同步状态。</p>`
-  }${repliesSection()}</main>`;
+  if (kind !== "video" || !list.length) {
+    return `<main class="library ${kind === "article" ? "library-articles" : "library-videos"}">${currentView()}<div class="library-head"><div class="segmented" role="tablist" aria-label="内容类型"><button role="tab" data-library="video" aria-selected="${kind === "video"}" class="${kind === "video" ? "active" : ""}">视频</button><button role="tab" data-library="article" aria-selected="${kind === "article"}" class="${kind === "article" ? "active" : ""}">文章</button></div><button class="primary" data-action="compose">导入新内容</button></div>${
+      list.length
+        ? list.map((item) => contentCard(item, [item])).join("")
+        : `<p class="library-empty">${kind === "video" ? "还没有视频。" : "还没有文章。"}导入一份，或通过本地服务推送到这里。每条内容下面是各平台的同步状态。</p>`
+    }${repliesSection()}</main>`;
+  }
+
+  const allGroups = groupVideoTasks(
+    list,
+    videoFingerprints,
+    state.selectedVersions || {},
+  );
+  const byCollection = new Map();
+  for (const group of allGroups) {
+    const col = inferCollectionName(group);
+    const arr = byCollection.get(col) || [];
+    arr.push(group);
+    byCollection.set(col, arr);
+  }
+  const collections = [...byCollection.entries()]
+    .sort((a, b) => {
+      if (a[0] === "未归类单集") return 1;
+      if (b[0] === "未归类单集") return -1;
+      return b[1].length - a[1].length;
+    })
+    .map(([name, groups]) => ({ name, groups }));
+
+  const validNames = new Set(["__all__", ...collections.map((c) => c.name)]);
+  const activeCol = validNames.has(state.selectedCollection)
+    ? state.selectedCollection
+    : collections[0]?.name || "__all__";
+  const currentGroups =
+    activeCol === "__all__"
+      ? allGroups
+      : byCollection.get(activeCol) || [];
+  const q = String(state.collectionQuery || "").trim().toLowerCase();
+  const visibleGroups = q
+    ? currentGroups.filter((g) =>
+        String(g[0]?.title || "").toLowerCase().includes(q),
+      )
+    : currentGroups;
+
+  const rail = `<aside class="collection-rail" aria-label="合集目录"><div class="collection-rail-title">合集目录</div><button type="button" class="collection-item${activeCol === "__all__" ? " active" : ""}" data-collection="__all__"><span class="collection-name">全部视频</span><span class="collection-count">${allGroups.length}</span></button>${collections
+    .map(
+      (c) =>
+        `<button type="button" class="collection-item${activeCol === c.name ? " active" : ""}" data-collection="${esc(c.name)}"><span class="collection-name">${esc(c.name)}</span><span class="collection-count">${c.groups.length}</span></button>`,
+    )
+    .join("")}</aside>`;
+
+  const stageTitle = activeCol === "__all__" ? "全部视频" : activeCol;
+  const stage = `<section class="collection-stage"><div class="collection-stage-head"><div><h2 class="collection-stage-title">${esc(stageTitle)}</h2><span class="collection-stage-sub">共 ${currentGroups.length} 集${q ? ` · 匹配 ${visibleGroups.length} 集` : ""}</span></div><input type="search" class="collection-search" data-collection-search="1" value="${esc(state.collectionQuery || "")}" placeholder="搜索本合集标题..."></div>${
+    visibleGroups.length
+      ? visibleGroups.map((group) => contentCard(group[0], group)).join("")
+      : `<p class="library-empty">本合集下没有匹配的视频。</p>`
+  }</section>`;
+
+  return `<main class="library library-videos">${currentView()}<div class="library-head"><div class="segmented" role="tablist" aria-label="内容类型"><button role="tab" data-library="video" aria-selected="true" class="active">视频</button><button role="tab" data-library="article" aria-selected="false">文章</button></div><button class="primary" data-action="compose">导入新内容</button></div><div class="collection-layout">${rail}${stage}</div>${repliesSection()}</main>`;
 }
 function render() {
   if (state.screen !== "compose") {
-    app.innerHTML = headerBar() + libraryMain() + settingsView();
+    app.innerHTML = headerBar() + libraryMain();
     mountPreviews();
     return;
   }
@@ -364,7 +450,7 @@ function render() {
       )
       .join(
         "",
-      )}</div><div class="phone"><div class="phone-bar"><span>‹</span><strong>${PLATFORMS[state.previewPlatform]?.name || "内容预览"}</strong><span>•••</span></div><div class="phone-content" id="platform-preview"></div></div>${state.kind === "article" ? articleCopyButtons() : ""}<div class="preview-foot">最终样式以平台编辑器为准 · 原文始终保留</div></div></section><section class="ai-note"><h3>${icon("spark")} 也可以交给 AI</h3><p>Agent 通过本地 CLI 推送草稿，再把编辑入口交还给你。</p><code class="code">omnipost draft article.md<br>--platforms wechat,xiaohongshu,x</code></section></aside></div><div id="job-history">${historyView()}</div><p class="bottom-note">一份内容，几处草稿。打开平台，再做一点自己的调整。</p></main>${settingsView()}<input hidden id="files" type="file" accept=".md,.markdown,image/*,video/*" multiple><input hidden id="folder" type="file" webkitdirectory multiple>`;
+      )}</div><div class="phone"><div class="phone-bar"><span>‹</span><strong>${PLATFORMS[state.previewPlatform]?.name || "内容预览"}</strong><span>•••</span></div><div class="phone-content" id="platform-preview"></div></div>${state.kind === "article" ? articleCopyButtons() : ""}<div class="preview-foot">最终样式以平台编辑器为准 · 原文始终保留</div></div></section><section class="ai-note"><h3>${icon("spark")} 支持本地服务与 MCP</h3><p>启动本地服务后，可通过 MCP 或 CLI 推送草稿，再把编辑入口交还给你。</p><code class="code">omnipost serve</code></section></aside></div><div id="job-history">${historyView()}</div><p class="bottom-note">一份内容，几处草稿。打开平台，再做一点自己的调整。</p></main><input hidden id="files" type="file" accept=".md,.markdown,image/*,video/*" multiple><input hidden id="folder" type="file" webkitdirectory multiple>`;
   renderPreview();
   bindFiles();
 }
@@ -455,10 +541,7 @@ function historyView() {
       : "")
   );
 }
-function settingsView() {
-  const paired = bridge.paired;
-  return `<dialog id="settings"><h2>把 AI 接到 Omnipost</h2><p>${paired ? "令牌已保存在这台电脑上。本机服务在运行时，扩展会自己连上，不用每次再运行 omnipost pair，也不用再粘贴令牌。" : "第一次把令牌粘贴到下面。保存之后，只要本机服务在运行，扩展会自动连接。"}平台登录和草稿操作仍在你的 Chrome 中完成。</p><code class="code">omnipost serve${paired ? "" : "<br>omnipost pair"}</code><label class="field-label" for="bridge-url">本地服务地址</label><input class="text-input" id="bridge-url" value="http://127.0.0.1:4318"><label class="field-label" for="bridge-token">连接令牌</label><input class="text-input" id="bridge-token" type="password" autocomplete="off" placeholder="${paired ? "已保存，留空则继续使用" : "粘贴 pair 命令返回的令牌"}"><p>令牌只保存在本机。连接后，AI 可以提交草稿任务、查看状态和打开编辑器。</p><div id="connect-error" class="error hidden"></div><footer><button class="quiet" data-action="close-settings">稍后连接</button><button class="primary" data-action="connect">${paired ? "重新连接" : "连接本地 AI"}</button></footer></dialog>`;
-}
+
 function renderPreview() {
   const el = document.querySelector("#platform-preview");
   if (!el) return;
@@ -681,6 +764,17 @@ function bindFiles() {
   }
 }
 app.addEventListener("input", (e) => {
+  if (e.target.dataset.collectionSearch) {
+    state.collectionQuery = e.target.value;
+    const pos = e.target.selectionStart;
+    render();
+    const nextInput = document.querySelector("[data-collection-search]");
+    if (nextInput) {
+      nextInput.focus();
+      if (pos != null) nextInput.setSelectionRange(pos, pos);
+    }
+    return;
+  }
   if (e.target.dataset.field) {
     state[e.target.dataset.field] = e.target.value;
     state.jobId = null;
@@ -772,6 +866,22 @@ app.addEventListener("click", async (e) => {
         persist();
       }
       await refresh();
+      return;
+    }
+    if (b.dataset.collection) {
+      state.selectedCollection = b.dataset.collection;
+      state.collectionQuery = "";
+      persist();
+      render();
+      return;
+    }
+    if (b.dataset.selectVersion) {
+      state.selectedVersions = {
+        ...(state.selectedVersions || {}),
+        [b.dataset.groupKey]: b.dataset.selectVersion,
+      };
+      persist();
+      render();
       return;
     }
     if (b.dataset.library) {
@@ -987,27 +1097,9 @@ app.addEventListener("click", async (e) => {
         persist();
         render();
         break;
-      case "settings":
-        document.querySelector("#settings").showModal();
-        break;
-      case "close-settings":
-        document.querySelector("#settings").close();
-        break;
-      case "connect": {
-        const url = document.querySelector("#bridge-url").value;
-        const token = document.querySelector("#bridge-token").value;
-        await send("CONNECT", { url, token });
-        document.querySelector("#settings").close();
-        await refresh();
-        break;
-      }
     }
   } catch (e) {
-    if (b.dataset.action === "connect") {
-      const el = document.querySelector("#connect-error");
-      el.classList.remove("hidden");
-      el.textContent = e.message;
-    } else fail(e);
+    fail(e);
   }
 });
 function previewMiss(asset) {
@@ -1259,9 +1351,7 @@ async function init() {
         send("ENSURE_BRIDGE")
           .then((r) => {
             if (!r?.bridge) return;
-            const changed =
-              r.bridge.connected !== bridge.connected ||
-              r.bridge.paired !== bridge.paired;
+            const changed = r.bridge.connected !== bridge.connected;
             bridge = r.bridge;
             if (!changed) return;
             const label = document.querySelector(".connection");

@@ -8,6 +8,115 @@ export function titleLimit(kind, id) {
 export function charLength(value) {
   return [...String(value || "")].length;
 }
+export function fitVideoTitle(rawTitle, platformId) {
+  const rules = PLATFORMS[platformId]?.copy?.video;
+  const clean = String(rawTitle || "").trim();
+  if (!rules || !clean) return clean;
+  const min = rules.titleMin || 1;
+  const max = rules.titleMax || 100;
+  const chars = [...clean];
+  if (chars.length >= min && chars.length <= max) return clean;
+  if (chars.length < min) return clean;
+
+  const firstSentence = clean.match(/^(.+?[？！?!])/u);
+  if (firstSentence) {
+    const cand = firstSentence[1].trim();
+    const len = charLength(cand);
+    if (len >= Math.max(min, 6) && len <= max) return cand;
+  }
+
+  const clauses = clean
+    .split(/(?<=[？！?!])|[：:|｜]|——|—/u)
+    .map((s) => s.trim().replace(/[，、；,;]+$/u, ""))
+    .filter(Boolean);
+  for (const cand of clauses) {
+    const len = charLength(cand);
+    if (len >= Math.max(min, 6) && len <= max) return cand;
+  }
+
+  const stripped = clean.replace(/^(?:为什么说|为什么|到底什么是)/u, "").trim();
+  if (stripped && charLength(stripped) >= min && charLength(stripped) <= max) {
+    return stripped;
+  }
+
+  const commaParts = clean
+    .split(/[，,]/u)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const cand of commaParts) {
+    const len = charLength(cand);
+    if (len >= Math.max(min, 6) && len <= max) return cand;
+  }
+
+  let sliced = chars
+    .slice(0, max)
+    .join("")
+    .replace(/[，、：:；;“"（(]+$/u, "");
+  if (charLength(sliced) < min) sliced = chars.slice(0, max).join("");
+  return sliced;
+}
+export function sanitizePlatformOverrides(
+  rawOverrides = {},
+  {
+    platforms,
+    baseTitle = "",
+    hasSchedule = false,
+    personaChannels = {},
+    autoFitTitle = true,
+  } = {},
+) {
+  const targetIds = Array.isArray(platforms)
+    ? platforms
+    : Object.keys(PLATFORMS);
+  const out = {};
+  for (const id of targetIds) {
+    if (!PLATFORMS[id]) continue;
+    const src =
+      rawOverrides && typeof rawOverrides[id] === "object" && rawOverrides[id]
+        ? rawOverrides[id]
+        : {};
+    const allowed = [
+      "title",
+      "description",
+      "tags",
+      ...(hasSchedule ? ["collection"] : []),
+      ...(PLATFORMS[id].categoryMax ? ["category"] : []),
+    ];
+    const entry = {};
+    for (const key of allowed) {
+      if (typeof src[key] === "string") {
+        const val = key === "description" ? src[key] : src[key].trim();
+        if (val) entry[key] = val;
+      }
+    }
+    const ch = personaChannels?.[id];
+    if (!entry.tags && typeof ch?.defaultTags === "string" && ch.defaultTags.trim()) {
+      entry.tags = ch.defaultTags.trim();
+    }
+    if (
+      hasSchedule &&
+      !entry.collection &&
+      typeof ch?.collection === "string" &&
+      ch.collection.trim()
+    ) {
+      entry.collection = ch.collection.trim();
+    }
+    const rules = PLATFORMS[id]?.copy?.video;
+    if (
+      autoFitTitle &&
+      baseTitle &&
+      rules?.titleMax &&
+      !entry.title &&
+      charLength(baseTitle) > rules.titleMax
+    ) {
+      entry.title = fitVideoTitle(baseTitle, id);
+    }
+    if (Object.keys(entry).length > 0) {
+      out[id] = entry;
+    }
+  }
+  return out;
+}
 export function topicNames(value) {
   const names = [];
   for (const match of String(value || "").matchAll(/#([^\s#]+)/g))
@@ -89,21 +198,48 @@ export function videoFingerprintKey(job, asset) {
 export function validSha256(value) {
   return typeof value === "string" && /^[0-9a-f]{64}$/i.test(value);
 }
-export function groupVideoTasks(jobs, fingerprints) {
+export function normalizeEpisodeTitle(title) {
+  return String(title || "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .replace(
+      /(?:[\s·\-_|/]+|[(（【\[])(?:v\d+|第?\d+版|初版|终版|最终版|竖版|横版|横屏|竖屏|重配音版|无字幕版|修正版)[)）】\]]?$/giu,
+      "",
+    )
+    .trim()
+    .toLowerCase();
+}
+export function episodeGroupKey(job, fingerprints) {
+  if (job?.episodeId) return "episode:" + job.episodeId;
+  const normTitle = normalizeEpisodeTitle(job?.title);
+  if (normTitle) return "title:" + normTitle;
+  const asset =
+    job?.kind === "video" && job.assets?.find((a) => a.role === "video");
+  const checked = asset && fingerprints?.get(videoFingerprintKey(job, asset));
+  const hash = validSha256(asset?.sha256) ? asset.sha256 : checked;
+  if (validSha256(hash)) return "sha256:" + hash.toLowerCase();
+  return "job:" + job?.id;
+}
+export function groupVideoTasks(jobs, fingerprints, selectedByGroup = {}) {
   const groups = new Map();
   for (const job of jobs) {
-    const asset =
-      job.kind === "video" && job.assets?.find((a) => a.role === "video");
-    const checked = asset && fingerprints?.get(videoFingerprintKey(job, asset));
-    const hash = validSha256(asset?.sha256) ? asset.sha256 : checked;
-    const identity = validSha256(hash)
-      ? "sha256:" + hash.toLowerCase()
-      : "job:" + job.id;
+    const identity = episodeGroupKey(job, fingerprints);
     const group = groups.get(identity) || [];
     group.push(job);
     groups.set(identity, group);
   }
-  return [...groups.values()];
+  const result = [];
+  for (const [identity, list] of groups.entries()) {
+    const preferredId = selectedByGroup?.[identity];
+    list.sort((a, b) => {
+      const aSelected = preferredId ? a.id === preferredId : Boolean(a.isActiveVersion);
+      const bSelected = preferredId ? b.id === preferredId : Boolean(b.isActiveVersion);
+      if (aSelected !== bSelected) return aSelected ? -1 : 1;
+      return String(b.createdAt || "").localeCompare(String(a.createdAt || ""));
+    });
+    result.push(list);
+  }
+  return result;
 }
 export function ensurePlatform(job, platform) {
   const config = PLATFORMS[platform];

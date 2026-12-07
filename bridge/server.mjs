@@ -12,6 +12,7 @@ import {
   TERMINAL,
   safeUrl,
   validSha256,
+  sanitizePlatformOverrides,
 } from "../extension/shared/model.js";
 import { DOMParser } from "linkedom";
 import { renderArticle } from "../extension/shared/content.js";
@@ -24,33 +25,66 @@ import {
   replacementAsset,
   validReplacementWorkId,
 } from "../extension/shared/video-replacement.js";
+import { importTask, summarizeJob } from "../src/task-import.mjs";
+import { loadEnvFile } from "./env.mjs";
+import { createStudioStore, DEFAULT_USER_ID } from "./db.mjs";
+import { createPgStudioStore } from "./pg-store.mjs";
+import { handleStudioRoute, serveWebAsset } from "./studio-routes.mjs";
+import { createMcpHandler } from "./mcp.mjs";
+
 const CHUNK = 1024 ** 2;
 const equal = (a, b) => {
-  if (typeof a !== "string") return false;
+  if (typeof a !== "string" || typeof b !== "string") return false;
   const left = Buffer.from(a),
     right = Buffer.from(b);
   return left.length === right.length && crypto.timingSafeEqual(left, right);
 };
+
+function httpError(status, message) {
+  return Object.assign(new Error(message), { httpStatus: status });
+}
+
 export async function startBridge({
   port = 4318,
   dataDir = path.resolve(".local"),
   token,
+  databaseUrl,
 } = {}) {
+  loadEnvFile();
   await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
+  const pgUrl = databaseUrl !== undefined ? databaseUrl : (dataDir === path.resolve(".local") ? process.env.DATABASE_URL : "");
+  let studio;
+  if (pgUrl) {
+    try {
+      studio = await createPgStudioStore(pgUrl);
+    } catch (err) {
+      console.warn(`[studio] PostgreSQL unavailable (${err.message}), falling back to local SQLite`);
+      studio = await createStudioStore(dataDir);
+    }
+  } else {
+    studio = await createStudioStore(dataDir);
+  }
   const configFile = path.join(dataDir, "config.json");
   let config;
   try {
     config = JSON.parse(await fs.readFile(configFile, "utf8"));
   } catch {
-    config = { token: token || crypto.randomBytes(32).toString("hex"), port };
+    config = { port };
   }
-  if (token) config.token = token;
+  const activeToken =
+    typeof token === "string"
+      ? token
+      : process.env.OMNIPOST_TOKEN || "";
+  if (activeToken) config.token = activeToken;
+  else delete config.token;
   await fs.writeFile(configFile, JSON.stringify(config), { mode: 0o600 });
   await fs.chmod(configFile, 0o600);
+  const authRequired = Boolean(activeToken);
   const jobsDir = path.join(dataDir, "jobs");
   await fs.mkdir(jobsDir, { recursive: true });
   const jobs = new Map();
   const fingerprints = new Map();
+
   async function assetFingerprint(asset) {
     if (validSha256(asset.sha256)) return asset.sha256;
     if (!asset.filePath || !Number.isFinite(asset.mtimeMs)) return null;
@@ -86,6 +120,7 @@ export async function startBridge({
     });
     return result;
   }
+
   function videoRequestKey(job) {
     return JSON.stringify([
       job.title,
@@ -107,6 +142,7 @@ export async function startBridge({
       job.assets.map(({ role, type, size }) => [role, type, size]),
     ]);
   }
+
   async function identicalVideoTask(task) {
     const key = videoRequestKey(task);
     for (const existing of jobs.values()) {
@@ -120,6 +156,7 @@ export async function startBridge({
     }
     return null;
   }
+
   function recover(r) {
     if (TERMINAL.has(r.state) || r.state === "queued") return;
     const uncertain = r.state === "submitting";
@@ -130,6 +167,7 @@ export async function startBridge({
         : "服务曾中断，请检查平台现有草稿后再重试",
     });
   }
+
   let workerCapabilities = [];
   let worker = null,
     active = null,
@@ -171,6 +209,7 @@ export async function startBridge({
     stale.terminate();
   }, 5000);
   heartbeat.unref?.();
+
   for (const name of await fs.readdir(jobsDir)) {
     if (!name.endsWith(".json")) continue;
     try {
@@ -179,6 +218,7 @@ export async function startBridge({
       jobs.set(j.id, j);
     } catch {}
   }
+
   async function save(j) {
     const snapshot = JSON.stringify(j);
     const file = path.join(jobsDir, j.id + ".json");
@@ -189,6 +229,7 @@ export async function startBridge({
     });
     await persistence;
   }
+
   function view(j) {
     const copy = structuredClone(j);
     for (const a of copy.assets) delete a.filePath;
@@ -198,9 +239,11 @@ export async function startBridge({
     }
     return copy;
   }
+
   function done(j) {
     return Object.values(j.results).every((r) => TERMINAL.has(r.state));
   }
+
   function supportsSchedule(job) {
     if (!job.schedule) return true;
     return (
@@ -211,6 +254,7 @@ export async function startBridge({
       })
     );
   }
+
   async function requestVideoReplacement(job, platform, workId) {
     const assigned = worker;
     const requestId = crypto.randomUUID();
@@ -222,24 +266,44 @@ export async function startBridge({
         resolve(result);
       };
       const timeout = setTimeout(
-        () => finish({ ok: false, error: "换源回执等待超时，请先核对原稿", uncertain: true }),
+        () =>
+          finish({
+            ok: false,
+            error: "换源回执等待超时，请先核对原稿",
+            uncertain: true,
+          }),
         120000,
       );
       replacing = { assigned, requestId, jobId: job.id, finish };
-      assigned.send(JSON.stringify({
-        type: "replace-video",
-        requestId,
-        id: job.id,
-        platform,
-        workId,
-        at: job.schedule.at,
-      }), (error) => {
-        if (error) finish({ ok: false, error: "未能联系扩展，请先核对原稿", uncertain: true });
-      });
+      assigned.send(
+        JSON.stringify({
+          type: "replace-video",
+          requestId,
+          id: job.id,
+          platform,
+          workId,
+          at: job.schedule.at,
+        }),
+        (error) => {
+          if (error)
+            finish({
+              ok: false,
+              error: "未能联系扩展，请先核对原稿",
+              uncertain: true,
+            });
+        },
+      );
     });
   }
+
   async function dispatch() {
-    if (!worker || worker.readyState !== WebSocket.OPEN || active || replacing || closing)
+    if (
+      !worker ||
+      worker.readyState !== WebSocket.OPEN ||
+      active ||
+      replacing ||
+      closing
+    )
       return;
     const j = [...jobs.values()].find(
       (j) =>
@@ -271,6 +335,298 @@ export async function startBridge({
         }),
       );
   }
+
+  const service = {
+    studio,
+    getHealth() {
+      return {
+        ok: true,
+        connected: Boolean(worker),
+        authRequired,
+        mcp: true,
+        studio: true,
+        dbDriver: studio.driver || "sqlite",
+        ossEnabled: Boolean(studio.storage?.isOssEnabled?.()),
+        ossBucket: studio.storage?.bucket || "",
+        nativeVideoSchedule:
+          Boolean(worker) &&
+          workerCapabilities.includes(NATIVE_SCHEDULE_CAPABILITY),
+        nativeBilibiliSchedule:
+          Boolean(worker) &&
+          workerCapabilities.includes(PLATFORMS.bilibili.schedule.capability),
+        nativeTikTokSchedulePreparation:
+          Boolean(worker) &&
+          workerCapabilities.includes(PLATFORMS.tiktok.schedule.capability),
+        scheduledVideoReplacement:
+          Boolean(worker) &&
+          workerCapabilities.includes(VIDEO_REPLACEMENT_CAPABILITY),
+        openReadyPlatform:
+          Boolean(worker) &&
+          workerCapabilities.includes("open-ready-platform"),
+        pending: [...jobs.values()].filter((j) => !done(j)).length,
+      };
+    },
+    listJobs() {
+      return [...jobs.values()].map(view);
+    },
+    getJob(id) {
+      const j = jobs.get(id);
+      if (!j) throw httpError(404, "Job not found");
+      return view(j);
+    },
+    async getEpisodeWithJobs(userId, episodeId) {
+      const episode = await studio.getEpisode(userId, episodeId);
+      return {
+        ...episode,
+        publishes: episode.publishes.map((item) => {
+          const job = jobs.get(item.jobId);
+          return { ...item, job: job ? summarizeJob(view(job)) : null };
+        }),
+      };
+    },
+    async publishEpisode(userId, episodeId, opts = {}) {
+      const episode = await studio.getEpisode(userId, episodeId);
+      const project = await Promise.resolve()
+        .then(() => studio.getProject(userId, episode.projectId))
+        .catch(() => null);
+      const persona = await Promise.resolve()
+        .then(() => studio.getPersona(userId, project?.personaId))
+        .catch(() => null);
+      const targetVersionId = opts.videoVersionId || episode.activeVideoVersionId;
+      const version = episode.videoVersions.find((v) => v.id === targetVersionId);
+      if (!version) throw httpError(400, "该分集尚未登记可发布的视频版本");
+      const platforms = Array.isArray(opts.platforms)
+        ? opts.platforms
+        : String(opts.platforms || "")
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+      if (!platforms.length) throw httpError(400, "请至少选择一个发布平台");
+      const localVideoPath = studio.storage
+        ? await studio.storage.ensureLocalFile(version.storageDriver, version.storageKey, `v${version.versionNo}.mp4`)
+        : version.storageKey;
+      const localCoverLandscape = version.coverLandscapeKey
+        ? (studio.storage && !path.isAbsolute(version.coverLandscapeKey)
+            ? await studio.storage.ensureLocalFile("oss", version.coverLandscapeKey, "cover-landscape.jpg")
+            : version.coverLandscapeKey)
+        : undefined;
+      const localCoverPortrait = version.coverPortraitKey
+        ? (studio.storage && !path.isAbsolute(version.coverPortraitKey)
+            ? await studio.storage.ensureLocalFile("oss", version.coverPortraitKey, "cover-portrait.jpg")
+            : version.coverPortraitKey)
+        : undefined;
+      const epOverrides =
+        episode.platformOverrides && typeof episode.platformOverrides === "object"
+          ? episode.platformOverrides
+          : {};
+      const baseTitle = String(
+        opts.title || epOverrides.defaultTitle || episode.title || "",
+      ).trim();
+      const baseDescription =
+        opts.description !== undefined
+          ? String(opts.description)
+          : epOverrides.defaultDescription !== undefined
+            ? String(epOverrides.defaultDescription)
+            : String(episode.summary || "");
+      const scheduleAt = opts.scheduleAt || undefined;
+      const mergedRawOverrides = {};
+      for (const id of platforms) {
+        mergedRawOverrides[id] = {
+          ...(typeof epOverrides[id] === "object" && epOverrides[id]
+            ? epOverrides[id]
+            : {}),
+          ...(typeof opts.overrides?.[id] === "object" && opts.overrides[id]
+            ? opts.overrides[id]
+            : {}),
+        };
+      }
+      const cleanOverrides = sanitizePlatformOverrides(mergedRawOverrides, {
+        platforms,
+        baseTitle,
+        hasSchedule: Boolean(scheduleAt),
+        personaChannels: persona?.publishConfig?.channels || {},
+        autoFitTitle: opts.autoFitTitle !== false,
+      });
+      const task = await importTask("video", localVideoPath, {
+        title: baseTitle,
+        description: baseDescription,
+        coverLandscape: localCoverLandscape,
+        coverPortrait: localCoverPortrait,
+        overrides: cleanOverrides,
+        platforms,
+        stage: Boolean(opts.stage),
+        scheduleAt,
+        collection: scheduleAt ? opts.collection || undefined : undefined,
+        submitScheduled: scheduleAt ? Boolean(opts.submitScheduled) : false,
+        aiGenerated: Boolean(opts.aiGenerated),
+      });
+      const created = await service.createJob({
+        ...task,
+        deduplicate: !opts.forceNew,
+      });
+      let jobValue = created.value;
+      if (created.status === 200) {
+        for (const plat of platforms) {
+          if (retryable(jobValue.results?.[plat])) {
+            try {
+              jobValue = await service.retryPlatform(jobValue.id, plat);
+            } catch {}
+          }
+        }
+      }
+      const mode = scheduleAt ? "schedule" : opts.stage ? "stage" : "draft";
+      const existingLink = (episode.publishes || []).find(
+        (p) => p.jobId === jobValue.id,
+      );
+      const link =
+        existingLink ||
+        (await studio.linkPublishJob(userId, {
+          episodeId: episode.id,
+          videoVersionId: version.id,
+          jobId: jobValue.id,
+          platforms,
+          mode,
+          scheduleAt: scheduleAt || null,
+        }));
+      return {
+        ok: true,
+        reused: created.status === 200,
+        link,
+        job: summarizeJob(jobValue),
+      };
+    },
+    async createJob(incoming) {
+      const task = validateTask(incoming);
+      if (!/^[\w-]{1,100}$/.test(task.id)) throw httpError(400, "任务 ID 无效");
+      if (jobs.has(task.id)) {
+        const existing = jobs.get(task.id);
+        if (
+          (existing.schedule || task.schedule) &&
+          JSON.stringify(existing.schedule) !== JSON.stringify(task.schedule)
+        )
+          throw httpError(409, "任务 ID 已绑定不同的定时参数");
+        if (
+          (existing.kind === "x_reply" || task.kind === "x_reply") &&
+          (existing.kind !== task.kind ||
+            existing.targetUrl !== task.targetUrl ||
+            existing.description !== task.description)
+        )
+          throw httpError(409, "任务 ID 已绑定另一份内容");
+        return { status: 200, value: view(existing) };
+      }
+      for (const a of task.assets) {
+        if (!a.filePath || !path.isAbsolute(a.filePath))
+          throw httpError(400, "素材必须提供本地绝对路径");
+        const st = await fs.stat(a.filePath);
+        if (!st.isFile() || st.size !== a.size)
+          throw httpError(400, "素材已变化或不是文件：" + a.name);
+        a.mtimeMs = st.mtimeMs;
+        // Only the bridge may attach a verified hash to a local source.
+        delete a.sha256;
+        if (task.kind === "video") {
+          a.sha256 = await assetFingerprint(a);
+          if (!a.sha256) throw httpError(400, "素材读取时发生变化：" + a.name);
+        }
+      }
+      if (task.kind === "article")
+        task.prepared = renderArticle(task.markdown, task.assets, DOMParser);
+      return lock(async () => {
+        // Recheck after reading the files to make concurrent submissions idempotent.
+        const existing = jobs.get(task.id);
+        if (existing) {
+          if (
+            JSON.stringify(existing.schedule) !==
+              JSON.stringify(task.schedule) ||
+            existing.kind !== task.kind ||
+            (task.kind === "x_reply" &&
+              (existing.targetUrl !== task.targetUrl ||
+                existing.description !== task.description))
+          )
+            throw httpError(409, "任务 ID 已绑定另一份内容或定时参数");
+          return { status: 200, value: view(existing) };
+        }
+        const duplicate =
+          task.kind === "video" && incoming.deduplicate === true
+            ? await identicalVideoTask(task)
+            : null;
+        if (duplicate) return { status: 200, value: view(duplicate) };
+        const j = { ...task, results: initialResults(task) };
+        await save(j);
+        jobs.set(j.id, j);
+        dispatch().catch(() => {});
+        return { status: 201, value: view(j) };
+      });
+    },
+    async deleteJob(id) {
+      const j = jobs.get(id);
+      if (!j) throw httpError(404, "Job not found");
+      if (active === j.id || replacing?.jobId === j.id)
+        throw httpError(409, "这条草稿正在交接，完成后再删除");
+      jobs.delete(id);
+      await fs.unlink(path.join(jobsDir, id + ".json")).catch(() => {});
+      return { ok: true };
+    },
+    async retryPlatform(id, key) {
+      const j = jobs.get(id);
+      if (!j) throw httpError(404, "Job not found");
+      if (!j.platforms.includes(key)) throw httpError(400, "任务不包含该平台");
+      if (!retryable(j.results[key]))
+        throw httpError(409, "已成功或正在执行的平台不能重复创建草稿");
+      if (active === j.id)
+        throw httpError(409, "当前任务仍在执行，请完成后重试");
+      j.results[key] = {
+        state: "queued",
+        message: "等待重试",
+        updatedAt: new Date().toISOString(),
+      };
+      await save(j);
+      dispatch().catch(() => {});
+      return view(j);
+    },
+    openDraft(id, key) {
+      const j = jobs.get(id);
+      if (!j) throw httpError(404, "Job not found");
+      if (!j.platforms.includes(key)) throw httpError(400, "任务不包含该平台");
+      if (!worker) throw httpError(409, "Chrome 扩展未连接");
+      worker.send(JSON.stringify({ type: "open", id, platform: key }));
+      return { ok: true };
+    },
+    async replaceVideo(id, key, workId) {
+      const j = jobs.get(id);
+      if (!j) throw httpError(404, "Job not found");
+      if (!validReplacementWorkId(key, workId))
+        throw httpError(400, "请提供该平台的有效原作品 ID");
+      if (!replacementAsset(j, key) || j.results[key]?.state !== "ready")
+        throw httpError(409, "请先交接仍在定时时段内的同平台替换视频");
+      if (
+        !worker ||
+        worker.readyState !== WebSocket.OPEN ||
+        !workerCapabilities.includes(VIDEO_REPLACEMENT_CAPABILITY)
+      )
+        throw httpError(409, "请连接支持原预约换源的新版 Chrome 扩展");
+      if (active || replacing) throw httpError(409, "已有任务在运行");
+      const result = await requestVideoReplacement(j, key, workId);
+      dispatch().catch(() => {});
+      if (!result.ok) {
+        throw Object.assign(new Error(result.error || "换源失败"), {
+          httpStatus: result.uncertain ? 504 : 409,
+          payload: result,
+        });
+      }
+      return {
+        ok: true,
+        state: "video_selected",
+        persisted: false,
+        id: j.id,
+        platform: key,
+        workId,
+        scheduledAt: j.schedule.at,
+      };
+    },
+  };
+
+  const handleMcp = createMcpHandler(service);
+
   function reply(res, status, value) {
     res.writeHead(status, {
       "Content-Type": "application/json; charset=utf-8",
@@ -278,6 +634,7 @@ export async function startBridge({
     });
     res.end(JSON.stringify(value));
   }
+
   function allowExtension(req, res) {
     const origin = req.headers.origin;
     if (!origin || !publicOrigin(origin)) return;
@@ -285,28 +642,60 @@ export async function startBridge({
     res.setHeader("Access-Control-Allow-Private-Network", "true");
     res.setHeader(
       "Access-Control-Allow-Headers",
-      "Authorization, Content-Type",
+      "Authorization, Content-Type, Accept, Mcp-Session-Id",
     );
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
     res.setHeader("Access-Control-Max-Age", "600");
     res.setHeader("Vary", "Origin");
   }
+
   async function body(req) {
     let text = "";
     for await (const chunk of req) {
       text += chunk;
       if (Buffer.byteLength(text) > 4 * 1024 ** 2)
-        throw new Error("请求超过4MB");
+        throw httpError(400, "请求超过4MB");
     }
     return JSON.parse(text || "{}");
   }
-  function publicOrigin(origin) {
-    return !origin || /^chrome-extension:\/\/[a-p]{32}$/.test(origin);
+
+  const extraOrigins = new Set(
+    String(process.env.OMNIPOST_ALLOWED_ORIGINS || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+  const extraHosts = new Set(
+    String(process.env.OMNIPOST_ALLOWED_HOSTS || "")
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
+
+  function allowedHost(host) {
+    if (!host) return false;
+    if (/^(127\.0\.0\.1|localhost):\d+$/.test(host)) return true;
+    return extraHosts.has(host.toLowerCase());
   }
+
+  function publicOrigin(origin) {
+    return (
+      !origin ||
+      /^chrome-extension:\/\/[a-p]{32}$/.test(origin) ||
+      /^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(origin) ||
+      extraOrigins.has(origin)
+    );
+  }
+
+  function isAuthorized(req) {
+    if (!authRequired) return true;
+    return equal(req.headers.authorization || "", "Bearer " + activeToken);
+  }
+
   const server = http.createServer(async (req, res) => {
     try {
       const host = req.headers.host || "";
-      if (!/^(127\.0\.0\.1|localhost):\d+$/.test(host))
+      if (!allowedHost(host))
         return reply(res, 403, { error: "Host rejected" });
       const url = new URL(req.url, "http://127.0.0.1");
       if (!publicOrigin(req.headers.origin))
@@ -317,28 +706,78 @@ export async function startBridge({
         res.end();
         return;
       }
+      if (
+        req.method === "GET" &&
+        (url.pathname === "/" ||
+          url.pathname === "/index.html" ||
+          url.pathname === "/app.js" ||
+          url.pathname === "/style.css" ||
+          url.pathname.startsWith("/assets/"))
+      ) {
+        if (await serveWebAsset(res, url.pathname)) return;
+      }
+      if (
+        req.method === "GET" &&
+        (url.pathname === "/projects" ||
+          url.pathname.startsWith("/projects/") ||
+          url.pathname === "/persona" ||
+          url.pathname.startsWith("/persona/") ||
+          url.pathname === "/queue")
+      ) {
+        if (await serveWebAsset(res, "/index.html")) return;
+      }
       if (req.method === "GET" && url.pathname === "/health")
-        return reply(res, 200, {
-          ok: true,
-          connected: Boolean(worker),
-          nativeVideoSchedule:
-            Boolean(worker) &&
-            workerCapabilities.includes(NATIVE_SCHEDULE_CAPABILITY),
-          nativeBilibiliSchedule:
-            Boolean(worker) &&
-            workerCapabilities.includes(PLATFORMS.bilibili.schedule.capability),
-          nativeTikTokSchedulePreparation:
-            Boolean(worker) &&
-            workerCapabilities.includes(PLATFORMS.tiktok.schedule.capability),
-          scheduledVideoReplacement:
-            Boolean(worker) &&
-            workerCapabilities.includes(VIDEO_REPLACEMENT_CAPABILITY),
-          pending: [...jobs.values()].filter((j) => !done(j)).length,
-        });
-      if (!equal(req.headers.authorization || "", "Bearer " + config.token))
+        return reply(res, 200, service.getHealth());
+      if (!isAuthorized(req))
         return reply(res, 401, { error: "Unauthorized" });
+
+      const userId = DEFAULT_USER_ID;
+      if (url.pathname.startsWith("/api/")) {
+        await handleStudioRoute(req, res, url, {
+          userId,
+          service,
+          studio,
+          body,
+          reply,
+        });
+        return;
+      }
+
+      if (url.pathname === "/mcp") {
+        if (req.method === "POST") {
+          let payload;
+          try {
+            payload = await body(req);
+          } catch {
+            return reply(res, 400, {
+              jsonrpc: "2.0",
+              id: null,
+              error: { code: -32700, message: "Parse error" },
+            });
+          }
+          const out = await handleMcp(payload, { userId });
+          if (out.status === 202) {
+            res.writeHead(202, { "Cache-Control": "no-store" });
+            res.end();
+            return;
+          }
+          return reply(res, out.status, out.body);
+        }
+        if (req.method === "DELETE") {
+          res.writeHead(204, { "Cache-Control": "no-store" });
+          res.end();
+          return;
+        }
+        res.writeHead(405, {
+          Allow: "POST, DELETE, OPTIONS",
+          "Content-Type": "application/json; charset=utf-8",
+        });
+        res.end(JSON.stringify({ error: "Method not allowed" }));
+        return;
+      }
+
       if (req.method === "GET" && url.pathname === "/jobs")
-        return reply(res, 200, { jobs: [...jobs.values()].map(view) });
+        return reply(res, 200, { jobs: service.listJobs() });
       if (req.method === "GET" && url.pathname === "/video-fingerprints") {
         const entries = [];
         for (const j of jobs.values()) {
@@ -352,69 +791,8 @@ export async function startBridge({
       }
       if (req.method === "POST" && url.pathname === "/jobs") {
         const incoming = await body(req);
-        const task = validateTask(incoming);
-        if (!/^[\w-]{1,100}$/.test(task.id)) throw new Error("任务 ID 无效");
-        if (jobs.has(task.id)) {
-          const existing = jobs.get(task.id);
-          if (
-            (existing.schedule || task.schedule) &&
-            JSON.stringify(existing.schedule) !== JSON.stringify(task.schedule)
-          )
-            return reply(res, 409, { error: "任务 ID 已绑定不同的定时参数" });
-          if (
-            (existing.kind === "x_reply" || task.kind === "x_reply") &&
-            (existing.kind !== task.kind ||
-              existing.targetUrl !== task.targetUrl ||
-              existing.description !== task.description)
-          )
-            return reply(res, 409, { error: "任务 ID 已绑定另一份内容" });
-          return reply(res, 200, view(existing));
-        }
-        for (const a of task.assets) {
-          if (!a.filePath || !path.isAbsolute(a.filePath))
-            throw new Error("AI素材必须提供本地绝对路径");
-          const st = await fs.stat(a.filePath);
-          if (!st.isFile() || st.size !== a.size)
-            throw new Error("素材已变化或不是文件：" + a.name);
-          a.mtimeMs = st.mtimeMs;
-          // Only the bridge may attach a verified hash to a local source.
-          delete a.sha256;
-          if (task.kind === "video") {
-            a.sha256 = await assetFingerprint(a);
-            if (!a.sha256) throw new Error("素材读取时发生变化：" + a.name);
-          }
-        }
-        if (task.kind === "article")
-          task.prepared = renderArticle(task.markdown, task.assets, DOMParser);
-        await lock(async () => {
-          // Recheck after reading the files to make concurrent submissions idempotent.
-          const existing = jobs.get(task.id);
-          if (existing) {
-            if (
-              JSON.stringify(existing.schedule) !==
-                JSON.stringify(task.schedule) ||
-              existing.kind !== task.kind ||
-              (task.kind === "x_reply" &&
-                (existing.targetUrl !== task.targetUrl ||
-                  existing.description !== task.description))
-            )
-              return reply(res, 409, {
-                error: "任务 ID 已绑定另一份内容或定时参数",
-              });
-            return reply(res, 200, view(existing));
-          }
-          const duplicate =
-            task.kind === "video" && incoming.deduplicate === true
-              ? await identicalVideoTask(task)
-              : null;
-          if (duplicate) return reply(res, 200, view(duplicate));
-          const j = { ...task, results: initialResults(task) };
-          await save(j);
-          jobs.set(j.id, j);
-          reply(res, 201, view(j));
-          dispatch().catch(() => {});
-        });
-        return;
+        const created = await service.createJob(incoming);
+        return reply(res, created.status, created.value);
       }
       const match =
         /^\/jobs\/([\w-]+)(?:\/(assets|retry|open|replace-video)(?:\/([\w-]+))?)?$/.exec(
@@ -425,15 +803,8 @@ export async function startBridge({
         j = jobs.get(id);
       if (!j) return reply(res, 404, { error: "Job not found" });
       if (!action && req.method === "GET") return reply(res, 200, view(j));
-      if (!action && req.method === "DELETE") {
-        if (active === j.id || replacing?.jobId === j.id)
-          return reply(res, 409, {
-            error: "这条草稿正在交接，完成后再删除",
-          });
-        jobs.delete(id);
-        await fs.unlink(path.join(jobsDir, id + ".json")).catch(() => {});
-        return reply(res, 200, { ok: true });
-      }
+      if (!action && req.method === "DELETE")
+        return reply(res, 200, await service.deleteJob(id));
       if (action === "assets" && req.method === "GET") {
         const a = j.assets.find((a) => a.id === key);
         if (!a) return reply(res, 404, { error: "Asset not found" });
@@ -446,7 +817,7 @@ export async function startBridge({
           return reply(res, 400, { error: "Invalid chunk" });
         const st = await fs.stat(a.filePath);
         if (st.size !== a.size || st.mtimeMs !== a.mtimeMs)
-          throw new Error("源文件已修改，请重新创建任务");
+          throw httpError(400, "源文件已修改，请重新创建任务");
         const file = await fs.open(a.filePath, "r");
         try {
           const buffer = Buffer.alloc(
@@ -465,59 +836,20 @@ export async function startBridge({
           await file.close();
         }
       }
-      if (action === "retry" && req.method === "POST") {
-        if (!j.platforms.includes(key)) throw new Error("任务不包含该平台");
-        if (!retryable(j.results[key]))
-          return reply(res, 409, {
-            error: "已成功或正在执行的平台不能重复创建草稿",
-          });
-        if (active === j.id)
-          return reply(res, 409, { error: "当前任务仍在执行，请完成后重试" });
-        j.results[key] = {
-          state: "queued",
-          message: "等待重试",
-          updatedAt: new Date().toISOString(),
-        };
-        await save(j);
-        reply(res, 200, view(j));
-        dispatch().catch(() => {});
-        return;
-      }
-      if (action === "open" && req.method === "POST") {
-        if (!j.platforms.includes(key)) throw new Error("任务不包含该平台");
-        if (!worker) return reply(res, 409, { error: "Chrome 扩展未连接" });
-        worker.send(JSON.stringify({ type: "open", id, platform: key }));
-        return reply(res, 200, { ok: true });
-      }
+      if (action === "retry" && req.method === "POST")
+        return reply(res, 200, await service.retryPlatform(id, key));
+      if (action === "open" && req.method === "POST")
+        return reply(res, 200, service.openDraft(id, key));
       if (action === "replace-video" && req.method === "POST") {
         const { workId } = await body(req);
-        if (!validReplacementWorkId(key, workId))
-          return reply(res, 400, { error: "请提供该平台的有效原作品 ID" });
-        if (!replacementAsset(j, key) || j.results[key]?.state !== "ready")
-          return reply(res, 409, { error: "请先交接仍在定时时段内的同平台替换视频" });
-        if (!worker || worker.readyState !== WebSocket.OPEN ||
-            !workerCapabilities.includes(VIDEO_REPLACEMENT_CAPABILITY))
-          return reply(res, 409, { error: "请连接支持原预约换源的新版 Chrome 扩展" });
-        if (active || replacing)
-          return reply(res, 409, { error: "已有任务在运行" });
-        const result = await requestVideoReplacement(j, key, workId);
-        dispatch().catch(() => {});
-        if (!result.ok) return reply(res, result.uncertain ? 504 : 409, result);
-        return reply(res, 200, {
-          ok: true,
-          state: "video_selected",
-          persisted: false,
-          id: j.id,
-          platform: key,
-          workId,
-          scheduledAt: j.schedule.at,
-        });
+        return reply(res, 200, await service.replaceVideo(id, key, workId));
       }
       reply(res, 404, { error: "Not found" });
     } catch (e) {
-      reply(res, 400, { error: e.message });
+      reply(res, e.httpStatus || 400, e.payload || { error: e.message });
     }
   });
+
   const sockets = new WebSocketServer({
     noServer: true,
     maxPayload: 1024 ** 2,
@@ -526,7 +858,7 @@ export async function startBridge({
     if (
       req.url !== "/worker" ||
       !publicOrigin(req.headers.origin) ||
-      !/^(127\.0\.0\.1|localhost):\d+$/.test(req.headers.host || "")
+      !allowedHost(req.headers.host || "")
     ) {
       socket.destroy();
       return;
@@ -551,7 +883,10 @@ export async function startBridge({
           }
           if (!authenticated) {
             await lock(async () => {
-              if (m.type !== "hello" || !equal(m.token, config.token)) {
+              if (
+                m.type !== "hello" ||
+                (authRequired && !equal(m.token, activeToken))
+              ) {
                 ws.close(1008, "Unauthorized or worker already connected");
                 return;
               }
@@ -590,21 +925,32 @@ export async function startBridge({
             return;
           }
           if (m.type === "replace-video-result") {
-            if (replacing?.assigned === ws && replacing.requestId === m.requestId) {
-              replacing.finish(m.result?.ok === true
-                ? { ok: true }
-                : { ok: false, error: String(m.result?.error || "原稿未接收替换视频").slice(0, 200) });
+            if (
+              replacing?.assigned === ws &&
+              replacing.requestId === m.requestId
+            ) {
+              replacing.finish(
+                m.result?.ok === true
+                  ? { ok: true }
+                  : {
+                      ok: false,
+                      error: String(
+                        m.result?.error || "原稿未接收替换视频",
+                      ).slice(0, 200),
+                    },
+              );
             }
             return;
           }
           if (m.type === "result") {
             const j = jobs.get(m.id);
-            if (
-              j?.delivery === "manual" &&
+            const canResumeFromReady =
+              j &&
               j.platforms.includes(m.platform) &&
-              m.result?.state === "opening" &&
-              j.results[m.platform]?.state === "ready"
-            ) {
+              j.results[m.platform]?.state === "ready" &&
+              (j.delivery === "manual" ||
+                PLATFORMS[m.platform]?.automation === "assist");
+            if (canResumeFromReady && m.result?.state === "opening") {
               if (active && active !== j.id)
                 throw new Error("另一个桥接任务正在执行");
               active = j.id;
@@ -613,11 +959,7 @@ export async function startBridge({
               throw new Error("Unexpected task result");
             if (
               TERMINAL.has(j.results[m.platform].state) &&
-              !(
-                j.delivery === "manual" &&
-                j.results[m.platform].state === "ready" &&
-                m.result?.state === "opening"
-              )
+              !(canResumeFromReady && m.result?.state === "opening")
             )
               return;
             if (
@@ -664,7 +1006,11 @@ export async function startBridge({
     ws.on("close", () => {
       clearTimeout(timer);
       if (replacing?.assigned === ws)
-        replacing.finish({ ok: false, error: "扩展连接中断，请先核对原稿", uncertain: true });
+        replacing.finish({
+          ok: false,
+          error: "扩展连接中断，请先核对原稿",
+          uncertain: true,
+        });
       if (worker !== ws) return;
       worker = null;
       const id = active;
@@ -682,17 +1028,22 @@ export async function startBridge({
       }
     });
   });
+
+  const listenHost = process.env.OMNIPOST_HOST || "127.0.0.1";
   await new Promise((resolve, reject) => {
     server.once("error", reject);
-    server.listen(port, "127.0.0.1", resolve);
+    server.listen(port, listenHost, resolve);
   });
   const actual = server.address().port;
   config.port = actual;
   await fs.writeFile(configFile, JSON.stringify(config), { mode: 0o600 });
   return {
     server,
+    studio,
     port: actual,
-    token: config.token,
+    token: activeToken || null,
+    mcpUrl: `http://127.0.0.1:${actual}/mcp`,
+    webUrl: `http://127.0.0.1:${actual}/`,
     configFile,
     jobs,
     async close() {
@@ -702,6 +1053,7 @@ export async function startBridge({
       await new Promise((resolve) => server.close(resolve));
       await new Promise((resolve) => sockets.close(resolve));
       await persistence;
+      await studio.close();
     },
   };
 }

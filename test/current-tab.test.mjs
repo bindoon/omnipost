@@ -555,3 +555,187 @@ test("抖音慢导航只向已提交的主文档派发一次，丢失响应时�
   assert.equal(injected.length, 1);
   assert.equal(sent, 1);
 });
+
+test("ready 辅助平台收到 OPEN 指令时打开对应投稿页并挂载侧栏焦点", async () => {
+  const jobs = new Map();
+  const created = [];
+  const side = [];
+  const sessionStore = {};
+  let listener;
+  const chrome = {
+    runtime: {
+      id: "ext",
+      getURL: (p) => "chrome-extension://ext/" + p,
+      onMessage: { addListener: (f) => (listener = f) },
+    },
+    storage: {
+      local: { get: async () => ({}), set: async () => {} },
+      session: {
+        set: async (obj) => Object.assign(sessionStore, obj),
+      },
+    },
+    tabs: {
+      onUpdated: { addListener() {} },
+      onActivated: { addListener() {} },
+      query: async () => [],
+      create: async (o) => {
+        created.push(o);
+        return { id: 108, ...o };
+      },
+    },
+    windows: { update: async () => {} },
+    scripting: { executeScript: async () => {} },
+    action: { onClicked: { addListener() {} } },
+    sidePanel: {
+      setOptions: async (o) => side.push(o),
+      open: async (o) => side.push({ open: o.tabId }),
+    },
+    alarms: { onAlarm: { addListener() {} }, create() {} },
+  };
+  vm.runInNewContext(backgroundSource, {
+    ...model,
+    ...target,
+    ...replacement,
+    chrome,
+    console,
+    URL,
+    URLSearchParams,
+    Map,
+    Promise,
+    Date,
+    WebSocket: { OPEN: 1 },
+    get: async (_, id) => jobs.get(id),
+    put: async (_, j) => jobs.set(j.id, structuredClone(j)),
+    all: async () => [],
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  });
+  jobs.set("ready-ch", {
+    id: "ready-ch",
+    kind: "video",
+    title: "佛教到底是怎么来的？",
+    platforms: ["channels"],
+    results: { channels: { state: "ready", message: "待填充" } },
+    assets: [],
+  });
+  const res = await new Promise((resolve) =>
+    listener(
+      { type: "OPEN", id: "ready-ch", platform: "channels" },
+      { id: "ext", url: "chrome-extension://ext/workbench.html" },
+      resolve,
+    ),
+  );
+  assert.equal(res.ok, true);
+  assert.equal(created.length, 1);
+  assert.equal(created[0].url, "https://channels.weixin.qq.com/platform");
+  assert.deepEqual(
+    { ...sessionStore["panelFocus.108"] },
+    {
+      jobId: "ready-ch",
+      platform: "channels",
+    },
+  );
+  assert.match(side[0].path, /focus=ready-ch/);
+});
+
+test("视频号填入若首次 sendMessage 报 Receiving end does not exist，自动重新注入并重试成功", async () => {
+  const jobs = new Map();
+  const injected = [];
+  let attempts = 0;
+  let listener;
+  const chrome = {
+    runtime: {
+      id: "ext",
+      getURL: (p) => "chrome-extension://ext/" + p,
+      onMessage: { addListener: (f) => (listener = f) },
+    },
+    storage: { local: { get: async () => ({}), set: async () => {} } },
+    tabs: {
+      onUpdated: { addListener() {} },
+      onActivated: { addListener() {} },
+      get: async (id) => ({
+        id,
+        url: "https://channels.weixin.qq.com/platform/post/create",
+        status: "complete",
+        windowId: 1,
+      }),
+      update: async () => {},
+      query: async () => [],
+      sendMessage: async (id, m, opts) => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error(
+            "Could not establish connection. Receiving end does not exist.",
+          );
+        }
+        return {
+          ok: true,
+          result: {
+            state: "needs_attention",
+            persisted: false,
+            message: "视频与文案已填入",
+            editorUrl: "https://channels.weixin.qq.com/platform/post/create",
+          },
+        };
+      },
+    },
+    windows: { update: async () => {} },
+    scripting: {
+      executeScript: async (o) => injected.push(structuredClone(o.target)),
+    },
+    action: { onClicked: { addListener() {} } },
+    alarms: { onAlarm: { addListener() {} }, create() {} },
+  };
+  vm.runInNewContext(backgroundSource, {
+    ...model,
+    ...target,
+    ...replacement,
+    chrome,
+    console,
+    URL,
+    URLSearchParams,
+    Map,
+    Promise,
+    Date,
+    WebSocket: { OPEN: 1 },
+    get: async (_, id) => jobs.get(id),
+    put: async (_, j) => jobs.set(j.id, structuredClone(j)),
+    all: async () => [],
+    setTimeout: (fn, ms) =>
+      ms === 350 ? setImmediate(fn) : setTimeout(fn, ms).unref(),
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval() {},
+  });
+  jobs.set("ch-retry", {
+    id: "ch-retry",
+    kind: "video",
+    title: "佛教到底是怎么来的？",
+    platforms: ["channels"],
+    overrides: {},
+    results: { channels: { state: "ready", message: "待填充" } },
+    assets: [
+      { id: "v", name: "v.mp4", size: 20, role: "video", type: "video/mp4" },
+    ],
+  });
+  const res = await new Promise((resolve) =>
+    listener(
+      { type: "FILL_CURRENT", id: "ch-retry", tabId: 55 },
+      { id: "ext", url: "chrome-extension://ext/panel.html" },
+      resolve,
+    ),
+  );
+  assert.equal(res.ok, true);
+  for (
+    let i = 0;
+    i < 40 && jobs.get("ch-retry")?.results.channels.state !== "needs_attention";
+    i++
+  )
+    await new Promise(setImmediate);
+  assert.equal(attempts, 2);
+  assert.deepEqual(injected[0], { tabId: 55, frameIds: [0] });
+  assert.equal(jobs.get("ch-retry").results.channels.state, "needs_attention");
+  assert.match(jobs.get("ch-retry").results.channels.message, /已填入/);
+});

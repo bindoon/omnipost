@@ -1,0 +1,41 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: omnipost-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-omnipost}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-omnipost_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-omnipost}
+    volumes:
+      - omnipost_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-omnipost} -d ${POSTGRES_DB:-omnipost}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: omnipost-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-omnipost}:${POSTGRES_PASSWORD:-omnipost_dev_password}@postgres:5432/${POSTGRES_DB:-omnipost}
+      OMNIPOST_HOST: 0.0.0.0
+      OMNIPOST_ALLOWED_HOSTS: ${OMNIPOST_ALLOWED_HOSTS:-omni.zhiyu.hk}
+      OMNIPOST_ALLOWED_ORIGINS: ${OMNIPOST_ALLOWED_ORIGINS:-https://omni.zhiyu.hk}
+    ports:
+      - "127.0.0.1:4318:4318"
+    volumes:
+      - omnipost_local:/app/.local
+
+volumes:
+  omnipost_pgdata:
+  omnipost_local:

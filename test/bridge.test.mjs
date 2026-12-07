@@ -800,3 +800,364 @@ test("正在交接的任务不能删除", async (t) => {
   assert.equal(denied.status, 409);
   assert.equal((await req("/jobs/busy")).status, 200);
 });
+
+test("本地默认免令牌模式：扩展无需令牌连接，标准 MCP Streamable HTTP 可直接调用", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "publisher-mcp-"));
+  const b = await startBridge({ port: 0, dataDir: dir });
+  t.after(async () => {
+    await b.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  assert.equal(b.token, null);
+
+  const ws = new WebSocket("ws://127.0.0.1:" + b.port + "/worker");
+  const next = inbox(ws);
+  t.after(() => ws.terminate());
+  await new Promise((resolve, reject) => {
+    ws.once("open", resolve);
+    ws.once("error", reject);
+  });
+  ws.send(JSON.stringify({ type: "hello", capabilities: ["manual-stage"] }));
+  assert.equal((await next()).type, "hello");
+
+  const mcpPost = async (payload, headers = {}) => {
+    const r = await fetch(b.mcpUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        ...headers,
+      },
+      body: JSON.stringify(payload),
+    });
+    const text = await r.text();
+    return { status: r.status, value: text ? JSON.parse(text) : null };
+  };
+
+  const init = await mcpPost({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: { protocolVersion: "2025-03-26", capabilities: {} },
+  });
+  assert.equal(init.status, 200);
+  assert.equal(init.value.result.serverInfo.name, "omnipost");
+
+  const notif = await mcpPost({
+    jsonrpc: "2.0",
+    method: "notifications/initialized",
+  });
+  assert.equal(notif.status, 202);
+
+  const list = await mcpPost({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+  const toolNames = list.value.result.tools.map((item) => item.name);
+  assert.ok(toolNames.includes("omnipost_health"));
+  assert.ok(toolNames.includes("omnipost_draft_article"));
+  assert.ok(toolNames.includes("omnipost_video"));
+
+  const health = await mcpPost({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: { name: "omnipost_health", arguments: {} },
+  });
+  const healthValue = JSON.parse(health.value.result.content[0].text);
+  assert.equal(healthValue.connected, true);
+  assert.equal(healthValue.authRequired, false);
+  assert.equal(healthValue.mcp, true);
+
+  const md = path.join(dir, "article.md");
+  await fs.writeFile(md, "# MCP 文章\n\n正文内容。");
+  const created = await mcpPost({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: {
+      name: "omnipost_draft_article",
+      arguments: { filePath: md, platforms: ["x"], id: "mcp-job-1" },
+    },
+  });
+  assert.equal(created.value.result.isError, undefined);
+  assert.equal((await next()).task.id, "mcp-job-1");
+  ws.send(
+    JSON.stringify({
+      type: "result",
+      id: "mcp-job-1",
+      platform: "x",
+      result: saved,
+    }),
+  );
+  assert.equal((await next()).type, "ack");
+
+  const got = await mcpPost({
+    jsonrpc: "2.0",
+    id: 5,
+    method: "tools/call",
+    params: { name: "omnipost_get_job", arguments: { id: "mcp-job-1" } },
+  });
+  assert.equal(
+    JSON.parse(got.value.result.content[0].text).results.x.state,
+    "draft_ready",
+  );
+});
+
+test("显式配置 token 时（SaaS 模式），MCP 端点强制校验 Bearer 令牌", async (t) => {
+  const { b } = await fixture(t);
+  const unauth = await fetch(b.mcpUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+  });
+  assert.equal(unauth.status, 401);
+  const ok = await fetch(b.mcpUrl, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer " + token,
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+  });
+  assert.equal(ok.status, 200);
+  assert.deepEqual((await ok.json()).result, {});
+});
+
+test("Studio Phase 1：人设 Soul、Brand Kit、项目脚本与视频多版本、一站式上下文与分集发布全链路", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "publisher-studio-"));
+  const b = await startBridge({ port: 0, dataDir: dir });
+  t.after(async () => {
+    await b.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  const ws = new WebSocket("ws://127.0.0.1:" + b.port + "/worker");
+  const next = inbox(ws);
+  t.after(() => ws.terminate());
+  await new Promise((resolve, reject) => {
+    ws.once("open", resolve);
+    ws.once("error", reject);
+  });
+  ws.send(JSON.stringify({ type: "hello", capabilities: ["manual-stage"] }));
+  assert.equal((await next()).type, "hello");
+
+  const callTool = async (name, args = {}) => {
+    const r = await fetch(b.mcpUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name, arguments: args },
+      }),
+    });
+    const body = await r.json();
+    assert.equal(body.result.isError, undefined, JSON.stringify(body));
+    return JSON.parse(body.result.content[0].text);
+  };
+
+  // 1. 更新默认人设 Soul & 登记账号级 Brand Kit（叮音效）
+  const persona = await callTool("omnipost_update_persona", {
+    name: "知鱼讲堂",
+    tagline: "用克制的视觉与叙事讲清复杂事物",
+    soulMarkdown: "# 品味\n- 克制、清晰、留白",
+  });
+  assert.equal(persona.name, "知鱼讲堂");
+
+  const sfxFile = path.join(dir, "ding.wav");
+  await fs.writeFile(sfxFile, "RIFF-ding");
+  await callTool("omnipost_upsert_asset", {
+    scope: "persona",
+    kind: "sfx",
+    name: "观点切换-叮",
+    filePath: sfxFile,
+    usageNote: "每次切核心观点在 0.2s 处叠加",
+  });
+
+  // 2. 创建项目《人体的河流》+ 登记项目级 3D 模型资产
+  await callTool("omnipost_upsert_project", {
+    slug: "body-river",
+    title: "人体的河流",
+    description: "经络与气血视觉科普",
+    styleRecipe: "开场固定3秒片头 -> 三段正文 -> 结尾留白",
+  });
+  const modelFile = path.join(dir, "human.glb");
+  await fs.writeFile(modelFile, "glb-binary");
+  await callTool("omnipost_upsert_asset", {
+    scope: "project",
+    scopeId: "body-river",
+    kind: "model_3d",
+    name: "人体经络3D模型",
+    filePath: modelFile,
+    usageNote: "本系列所有器官镜头必须加载此模型",
+  });
+
+  // 3. 批量同步分节与初版脚本 -> 迭代脚本 v2
+  const synced = await callTool("omnipost_sync_episodes", {
+    project: "body-river",
+    episodes: [
+      {
+        episodeNo: 1,
+        title: "气血的起点",
+        summary: "讲清气血运行的底层逻辑",
+        scriptMarkdown: "# 第一集\n初版口播稿。",
+      },
+      { episodeNo: 2, title: "经络的路径", summary: "第二集大纲" },
+    ],
+  });
+  assert.equal(synced.episodes.length, 2);
+  const ep1 = synced.episodes[0];
+  const v2Script = await callTool("omnipost_save_script", {
+    episodeId: ep1.id,
+    contentMarkdown: "# 第一集\n精修版口播稿。",
+    changeNote: "压缩开头 15 秒",
+  });
+  assert.equal(v2Script.versionNo, 2);
+
+  // 4. 登记多版本视频 v1 / v2 并验证标杆样片 + 一站式上下文
+  const vid1 = path.join(dir, "ep1-v1.mp4");
+  const vid2 = path.join(dir, "ep1-v2.mp4");
+  await fs.writeFile(vid1, "video-bytes-v1");
+  await fs.writeFile(vid2, "video-bytes-v2-better");
+  const vv1 = await callTool("omnipost_register_video_version", {
+    episodeId: ep1.id,
+    filePath: vid1,
+    label: "初剪",
+  });
+  const vv2 = await callTool("omnipost_register_video_version", {
+    episodeId: ep1.id,
+    filePath: vid2,
+    label: "4K终版",
+  });
+  assert.equal(vv1.versionNo, 1);
+  assert.equal(vv2.versionNo, 2);
+
+  await callTool("omnipost_upsert_project", {
+    slug: "body-river",
+    templateEpisodeId: ep1.id,
+  });
+
+  const ctx = await callTool("omnipost_get_project_context", {
+    project: "body-river",
+  });
+  assert.equal(ctx.persona.name, "知鱼讲堂");
+  assert.match(ctx.persona.soulMarkdown, /克制/);
+  assert.equal(ctx.assets.persona.length, 1);
+  assert.equal(ctx.assets.project.length, 1);
+  assert.equal(ctx.templateEpisode.id, ep1.id);
+  assert.equal(ctx.templateEpisode.activeScript.versionNo, 2);
+  assert.equal(ctx.templateEpisode.activeVideo.versionNo, 2);
+
+  // 5. Web 控制台页面与视频 Range 流式播放
+  const html = await fetch(b.webUrl);
+  assert.equal(html.status, 200);
+  assert.match(await html.text(), /Omnipost Studio/);
+  const partial = await fetch(
+    `http://127.0.0.1:${b.port}/api/media/video/${vv2.id}`,
+    { headers: { Range: "bytes=0-4" } },
+  );
+  assert.equal(partial.status, 206);
+  assert.equal(await partial.text(), "video");
+
+  // 6. 分集发布 -> 派发到扩展 -> 回执挂回分集详情
+  const pub = await callTool("omnipost_publish_episode", {
+    episodeId: ep1.id,
+    platforms: ["x"],
+    stage: true,
+  });
+  assert.equal(pub.ok, true);
+  const dispatched = await next();
+  assert.equal(dispatched.type, "task");
+  assert.equal(dispatched.task.id, pub.job.id);
+  const epAfter = await callTool("omnipost_get_episode", { episodeId: ep1.id });
+  assert.equal(epAfter.videoVersions.length, 2);
+  assert.equal(epAfter.publishes.length, 1);
+  assert.equal(epAfter.publishes[0].jobId, pub.job.id);
+
+  // 7. 超长主标题 + defaultDescription + 非平台字段清洗 + 重复推送去重不写重复记录
+  ws.send(
+    JSON.stringify({
+      type: "result",
+      id: pub.job.id,
+      platform: "x",
+      result: { state: "ready", message: "就绪" },
+    }),
+  );
+  assert.equal((await next()).type, "ack");
+
+  const syncedLong = await callTool("omnipost_sync_episodes", {
+    project: "body-river",
+    episodes: [
+      {
+        episodeNo: 3,
+        title: "佛教到底是怎么来的？为了解决印度人一个天大的焦虑",
+        summary: "内部三维镜头制作摘要，不应作为对外简介",
+        platformOverrides: {
+          defaultDescription: "正式对外发布的科普简介正文 #金刚经 #传统文化",
+          channels: { title: "佛教到底是怎么来的？" },
+          bilibili: { tags: "金刚经 传统文化" },
+        },
+      },
+    ],
+  });
+  const ep3 = syncedLong.episodes[0];
+  await callTool("omnipost_register_video_version", {
+    episodeId: ep3.id,
+    filePath: vid2,
+    label: "终版",
+  });
+  const pubRes = await fetch(
+    `http://127.0.0.1:${b.port}/api/episodes/${ep3.id}/publish`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        platforms: ["xiaohongshu", "douyin"],
+        collection: "立即发布时带了合集也不应报错",
+        stage: true,
+      }),
+    },
+  );
+  assert.equal(pubRes.status, 201);
+  const pubBody = await pubRes.json();
+  assert.equal(pubBody.ok, true);
+  const dispatched3 = await next();
+  assert.equal(dispatched3.type, "task");
+  assert.equal(
+    dispatched3.task.description,
+    "正式对外发布的科普简介正文 #金刚经 #传统文化",
+  );
+  assert.equal(
+    dispatched3.task.overrides.xiaohongshu.title,
+    "佛教到底是怎么来的？",
+  );
+  assert.equal("defaultDescription" in dispatched3.task.overrides, false);
+
+  // Mark manual stage task ready so queue is free, then re-submit identical publish
+  for (const plat of ["xiaohongshu", "douyin"]) {
+    ws.send(
+      JSON.stringify({
+        type: "result",
+        id: pubBody.job.id,
+        platform: plat,
+        result: { state: "ready", message: "就绪" },
+      }),
+    );
+    assert.equal((await next()).type, "ack");
+  }
+  const pubResDup = await fetch(
+    `http://127.0.0.1:${b.port}/api/episodes/${ep3.id}/publish`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        platforms: ["xiaohongshu", "douyin"],
+        stage: true,
+      }),
+    },
+  );
+  assert.equal(pubResDup.status, 201);
+  const pubBodyDup = await pubResDup.json();
+  assert.equal(pubBodyDup.reused, true);
+  assert.equal(pubBodyDup.job.id, pubBody.job.id);
+  const ep3After = await callTool("omnipost_get_episode", { episodeId: ep3.id });
+  assert.equal(ep3After.publishes.length, 1);
+});

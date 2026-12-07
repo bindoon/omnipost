@@ -1,0 +1,116 @@
+@layer theme, base, antd, components, utilities;
+
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  height: 100dvh;
+  margin: 0;
+  overflow: hidden;
+}
+
+body {
+  background: #ffffff;
+  color: #262626;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #c7c7c7 transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+*::-webkit-scrollbar-track,
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: #c7c7c7;
+  background-clip: padding-box;
+  border: 2px solid transparent;
+  border-radius: 999px;
+}
+
+.studio-sider.ant-layout-sider {
+  background: #fafafa !important;
+  border-right: 1px solid #eeeeee;
+}
+
+.studio-sider .ant-layout-sider-children {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: 0 12px 12px;
+  overflow: hidden;
+}
+
+.studio-sider .ant-menu {
+  background: transparent;
+  border-inline-end: 0 !important;
+}
+
+.studio-sider .ant-menu-item {
+  margin-inline: 0 !important;
+  width: 100% !important;
+  font-size: 13px;
+}
+
+.studio-md table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 10px 0 16px;
+  font-size: 13px;
+}
+
+.studio-md th,
+.studio-md td {
+  border: 1px solid #eeeeee;
+  padding: 8px 10px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.studio-md th {
+  background: #fafafa;
+  color: #737373;
+  font-weight: 600;
+}
+
+.studio-md h2,
+.studio-md h3 {
+  margin: 16px 0 8px;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: #1a1a1a;
+}
+
+.studio-md h2:first-child,
+.studio-md h3:first-child {
+  margin-top: 0;
+}
+
+.studio-md p {
+  margin: 0 0 10px;
+}
+
+.studio-md ul {
+  margin: 0 0 12px;
+  padding-left: 20px;
+  list-style: disc;
+}

@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: omnipost-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-omnipost}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-omnipost_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-omnipost}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5439}:5432"
+    volumes:
+      - omnipost_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-omnipost} -d ${POSTGRES_DB:-omnipost}"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  omnipost_pgdata:
