@@ -59,6 +59,105 @@ async function bridgePatch(job, platform, result) {
       JSON.stringify({ type: "result", id: job.id, platform, result }),
     );
 }
+async function bridgeSyncPublished(job) {
+  if (job?.bridgeJob && socket?.readyState === WebSocket.OPEN)
+    socket.send(
+      JSON.stringify({
+        type: "published-sync",
+        id: job.id,
+        published: job.published || {},
+        checks: job.checks || {},
+      }),
+    );
+}
+async function checkPublishedForJob(id, platform) {
+  if (processing) throw new Error("正在填入页面，完成后再核对");
+  if (checking) throw new Error("正在核对另一条内容");
+  const origin = await get("jobs", id);
+  if (!origin) throw new Error("任务不存在");
+  if (!PLATFORMS[platform]?.kinds.includes(origin.kind))
+    throw new Error("这个平台不能核对这条内容");
+  checking = true;
+  try {
+    const page = await readPlatformWorks(platform);
+    if (!page?.ok) throw new Error(page?.error || "没有读到作品列表");
+    if (page.loggedOut) {
+      origin.checks = {
+        ...(origin.checks || {}),
+        [platform]: {
+          found: false,
+          reason: "需要先登录",
+          checkedAt: new Date().toISOString(),
+        },
+      };
+      await save(origin);
+      await bridgeSyncPublished(origin);
+      return {
+        ok: true,
+        found: false,
+        reason: "需要先登录" + PLATFORMS[platform].name,
+      };
+    }
+    const entries = (await all("jobs"))
+      .filter((job) => PLATFORMS[platform].kinds.includes(job.kind))
+      .map((job) => ({
+        id: job.id,
+        title: job.overrides?.[platform]?.title ?? job.title,
+      }));
+    const matched = matchPublished(entries, page.items || []);
+    const checkedAt = new Date().toISOString();
+    let matchedCount = 0;
+    for (const [jobId, result] of Object.entries(matched)) {
+      if (!result.found) continue;
+      const job = await get("jobs", jobId);
+      if (!job) continue;
+      matchedCount += 1;
+      job.published = {
+        ...(job.published || {}),
+        [platform]: job.published?.[platform] || checkedAt,
+      };
+      job.checks = {
+        ...(job.checks || {}),
+        [platform]: {
+          found: true,
+          likes: Number.isFinite(result.likes) ? result.likes : null,
+          href: safeUrl(result.href),
+          title: result.title,
+          checkedAt,
+        },
+      };
+      await save(job);
+      await bridgeSyncPublished(job);
+    }
+    const mine = matched[origin.id] || {
+      found: false,
+      reason: page.note || "列表里没有同名标题",
+    };
+    if (!mine.found) {
+      origin.checks = {
+        ...(origin.checks || {}),
+        [platform]: {
+          found: false,
+          reason: mine.reason,
+          checkedAt,
+          seen: page.items?.length || 0,
+        },
+      };
+      await save(origin);
+      await bridgeSyncPublished(origin);
+    }
+    return {
+      ok: true,
+      found: Boolean(mine.found),
+      matchedCount,
+      likes: mine.likes ?? null,
+      reason: mine.reason || "",
+      seen: page.items?.length || 0,
+    };
+  } finally {
+    checking = false;
+  }
+}
 async function patch(id, platform, data) {
   queue = queue
     .catch(() => {})
@@ -543,6 +642,7 @@ async function connect(config) {
         capabilities: [
           "manual-stage",
           "open-ready-platform",
+          "check-published",
           "build-20261120-5",
           VIDEO_REPLACEMENT_CAPABILITY,
           NATIVE_SCHEDULE_CAPABILITY,
@@ -634,6 +734,20 @@ async function connect(config) {
             result,
           }));
       }
+      if (m.type === "check-published") {
+        let result;
+        try {
+          result = await checkPublishedForJob(m.id, m.platform);
+        } catch (error) {
+          result = { ok: false, error: error.message };
+        }
+        if (current.readyState === WebSocket.OPEN)
+          current.send(JSON.stringify({
+            type: "check-published-result",
+            requestId: m.requestId,
+            result,
+          }));
+      }
       if (m.type === "error") {
         await chrome.storage.local.set({ bridgeError: m.message });
         await announce();
@@ -706,10 +820,7 @@ async function openDraft(id, platform) {
   const r = j?.results[platform];
   if (!r) throw new Error("未找到该平台的草稿");
   if (j.kind === "x_reply") {
-    await chrome.tabs.create({
-      url: chrome.runtime.getURL("workbench.html"),
-      active: true,
-    });
+    await openWorkbench();
     return;
   }
   if (r.tabId) {
@@ -881,90 +992,11 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       }
       j.published = published;
       await save(j);
+      await bridgeSyncPublished(j);
       return { ok: true };
     }
     if (message.type === "CHECK_PUBLISHED") {
-      if (processing) throw new Error("正在填入页面，完成后再核对");
-      if (checking) throw new Error("正在核对另一条内容");
-      const origin = await get("jobs", message.id);
-      if (!origin) throw new Error("任务不存在");
-      const platform = message.platform;
-      if (!PLATFORMS[platform]?.kinds.includes(origin.kind))
-        throw new Error("这个平台不能核对这条内容");
-      checking = true;
-      try {
-        const page = await readPlatformWorks(platform);
-        if (!page?.ok) throw new Error(page?.error || "没有读到作品列表");
-        if (page.loggedOut) {
-          origin.checks = {
-            ...(origin.checks || {}),
-            [platform]: {
-              found: false,
-              reason: "需要先登录",
-              checkedAt: new Date().toISOString(),
-            },
-          };
-          await save(origin);
-          return {
-            ok: true,
-            found: false,
-            reason: "需要先登录" + PLATFORMS[platform].name,
-          };
-        }
-        const entries = (await all("jobs"))
-          .filter((job) => PLATFORMS[platform].kinds.includes(job.kind))
-          .map((job) => ({
-            id: job.id,
-            title: job.overrides?.[platform]?.title ?? job.title,
-          }));
-        const matched = matchPublished(entries, page.items || []);
-        const checkedAt = new Date().toISOString();
-        for (const [id, result] of Object.entries(matched)) {
-          if (!result.found) continue;
-          const job = await get("jobs", id);
-          if (!job) continue;
-          job.published = {
-            ...(job.published || {}),
-            [platform]: job.published?.[platform] || checkedAt,
-          };
-          job.checks = {
-            ...(job.checks || {}),
-            [platform]: {
-              found: true,
-              likes: Number.isFinite(result.likes) ? result.likes : null,
-              href: safeUrl(result.href),
-              title: result.title,
-              checkedAt,
-            },
-          };
-          await save(job);
-        }
-        const mine = matched[origin.id] || {
-          found: false,
-          reason: page.note || "列表里没有同名标题",
-        };
-        if (!mine.found) {
-          origin.checks = {
-            ...(origin.checks || {}),
-            [platform]: {
-              found: false,
-              reason: mine.reason,
-              checkedAt,
-              seen: page.items?.length || 0,
-            },
-          };
-          await save(origin);
-        }
-        return {
-          ok: true,
-          found: Boolean(mine.found),
-          likes: mine.likes ?? null,
-          reason: mine.reason || "",
-          seen: page.items?.length || 0,
-        };
-      } finally {
-        checking = false;
-      }
+      return checkPublishedForJob(message.id, message.platform);
     }
     if (message.type === "DELETE_JOB") {
       const j = await get("jobs", message.id);
@@ -1247,8 +1279,16 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     .catch((e) => reply({ ok: false, error: e.message }));
   return true;
 });
+async function workbenchUrl() {
+  try {
+    const { url } = await loadBridgeConfig();
+    return endpoint(url) + "/";
+  } catch {
+    return DEFAULT_BRIDGE_URL + "/";
+  }
+}
 async function openWorkbench() {
-  const base = chrome.runtime.getURL("workbench.html");
+  const base = await workbenchUrl();
   const tabs = await chrome.tabs.query({});
   const existing = tabs.find((t) => t.url?.startsWith(base));
   if (existing) {
@@ -1276,11 +1316,7 @@ function openPanel(tab) {
   chrome.sidePanel
     .setOptions({ tabId: tab.id, path, enabled: true })
     .catch(console.error);
-  return opened.catch(() =>
-    chrome.tabs.create({
-      url: chrome.runtime.getURL("workbench.html") + "?targetTab=" + tab.id,
-    }),
-  );
+  return opened.catch(() => openWorkbench());
 }
 chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
   if (!tab.url || surfaceFor(tab.url) !== "panel") return;

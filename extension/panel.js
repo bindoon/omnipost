@@ -81,7 +81,9 @@ function coverButtons(job) {
     .sort((a, b) => (rank[a.role] ?? 9) - (rank[b.role] ?? 9))
     .map((a) => {
       const label = coverLabel(a.role);
-      return `<div class="flex min-w-0 flex-col gap-2"><div class="relative grid aspect-[16/10] place-items-center overflow-hidden rounded-xl bg-slate-950 text-[11px] text-slate-400" data-thumb-for="${esc(job.id)}" data-thumb-asset="${esc(a.id)}"></div><button type="button" class="h-10 rounded-lg bg-brand text-sm font-medium text-white hover:bg-brand-dark" data-replace-job="${esc(job.id)}" data-replace-id="${esc(a.id)}">${replaceLabel()}</button><p class="replace-status text-xs leading-5 text-orange-900" data-status-for="${esc(a.id)}"></p><a class="text-center text-xs text-slate-500 underline decoration-slate-300 underline-offset-2 aria-disabled:pointer-events-none aria-disabled:opacity-40" data-download-for="${esc(a.id)}" download="${esc(a.name || "cover.png")}" aria-disabled="true">下载${label}</a></div>`;
+      const aspect =
+        a.role === "cover-portrait" ? "aspect-[3/4]" : "aspect-[4/3]";
+      return `<div class="flex min-w-0 flex-col gap-2"><div class="relative grid ${aspect} place-items-center overflow-hidden rounded-xl bg-slate-950 text-[11px] text-slate-400" data-thumb-for="${esc(job.id)}" data-thumb-asset="${esc(a.id)}"></div><button type="button" class="h-10 rounded-lg bg-brand text-sm font-medium text-white hover:bg-brand-dark" data-replace-job="${esc(job.id)}" data-replace-id="${esc(a.id)}">${replaceLabel()}</button><p class="replace-status text-xs leading-5 text-orange-900" data-status-for="${esc(a.id)}"></p><a class="text-center text-xs text-slate-500 underline decoration-slate-300 underline-offset-2 aria-disabled:pointer-events-none aria-disabled:opacity-40" data-download-for="${esc(a.id)}" download="${esc(a.name || "cover.png")}" aria-disabled="true">下载${label}</a></div>`;
     })
     .join("");
 }
@@ -141,7 +143,7 @@ function replacementCard(job) {
   return `<article class="card mt-3 rounded-2xl border border-slate-200 bg-white p-4"><h2 class="text-base font-semibold text-slate-900">${esc(titleOf(job))}</h2><p class="mt-1 break-all text-sm text-slate-600">${esc(asset.name)}</p><p class="mt-1 text-sm text-slate-600">${esc(at)}</p><button type="button" class="mt-3 h-10 w-full rounded-xl bg-brand text-sm font-medium text-white" data-replace-video="${esc(job.id)}">用此文件替换视频</button><p class="mt-2 text-sm text-slate-600" role="status"></p></article>`;
 }
 function guideBar() {
-  return `<div class="sticky top-0 z-10 -mx-4 -mt-4 mb-4 border-b border-slate-200/80 bg-[#f3f6f4]/95 px-4 py-3 backdrop-blur"><button type="button" class="flex w-full items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-left shadow-sm" data-action="workbench"><span class="min-w-0"><span class="block text-sm font-semibold text-slate-900">打开完整工作台</span><small class="mt-0.5 block text-xs font-normal text-slate-500">管理内容、复制正文、删除草稿在那里进行</small></span><span aria-hidden="true" class="text-slate-400">→</span></button></div>`;
+  return `<div class="sticky top-0 z-10 -mx-4 -mt-4 mb-4 border-b border-slate-200/80 bg-[#f3f6f4]/95 px-4 py-3 backdrop-blur"><button type="button" class="flex w-full items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-left shadow-sm" data-action="workbench"><span class="min-w-0"><span class="block text-sm font-semibold text-slate-900">打开完整工作台</span><small class="mt-0.5 block text-xs font-normal text-slate-500">在 Web 工作台管理系列、脚本、视频与发布队列</small></span><span aria-hidden="true" class="text-slate-400">→</span></button></div>`;
 }
 function pageError() {
   return error

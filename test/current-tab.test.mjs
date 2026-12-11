@@ -298,8 +298,9 @@ test("素材交接不建平台页；点击插件保留标签；填充用原页�
     assert.equal(created.length, 0);
     assert.deepEqual(jobs.get(id).results.xiaohongshu, result);
   }
+  pageUrl = "https://x.com/compose/post";
   await clicked({ id: 7, url: "https://example.com/" });
-  assert.match(created[0].url, /workbench\.html$/);
+  assert.equal(created[0].url, "http://127.0.0.1:4318/");
   assert.doesNotMatch(created[0].url, /targetTab/);
   for (
     let i = 0;

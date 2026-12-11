@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   App as AntdApp,
   Button,
@@ -6,10 +6,12 @@ import {
   Empty,
   Image,
   Input,
+  InputNumber,
   Modal,
   Popconfirm,
   Segmented,
   Select,
+  Slider,
   Space,
   Tag,
   Tooltip,
@@ -25,6 +27,7 @@ import {
   PlayCircleOutlined,
   PlusOutlined,
   SearchOutlined,
+  ThunderboltOutlined,
 } from "@ant-design/icons";
 import {
   ASSET_KIND_LABELS,
@@ -106,12 +109,17 @@ function ensureModelViewer() {
   return modelViewerPromise;
 }
 
+const SPEED_PRESETS = [0.9, 1.0, 1.05, 1.1, 1.15, 1.2];
+const BASE_REF_CPS = 3.95;
+
 export function BrandKitPanel({
   scope,
   scopeId,
   title,
   assets = [],
   ossEnabled = false,
+  voiceConfig = null,
+  onSaveVoiceConfig = null,
   onChanged,
 }) {
   const { message } = AntdApp.useApp();
@@ -122,10 +130,8 @@ export function BrandKitPanel({
 
   // Add Modal state
   const [addOpen, setAddOpen] = useState(false);
-  const [sourceMode, setSourceMode] = useState("upload");
   const [kind, setKind] = useState("model_3d");
   const [name, setName] = useState("");
-  const [filePath, setFilePath] = useState("");
   const [usageNote, setUsageNote] = useState("");
   const [selectedFile, setSelectedFile] = useState(null);
   const [submitting, setSubmitting] = useState(false);
@@ -135,6 +141,19 @@ export function BrandKitPanel({
   const [mvReady, setMvReady] = useState(false);
   const [mvError, setMvError] = useState("");
   const [textContent, setTextContent] = useState("");
+
+  // Audio speed preview & global voiceConfig editor state
+  const modalAudioRef = useRef(null);
+  const cardAudioRefs = useRef({});
+  const [cardRates, setCardRates] = useState({});
+  const [previewRate, setPreviewRate] = useState(1.0);
+  const [vcSpeedRate, setVcSpeedRate] = useState(1.0);
+  const [vcTargetCps, setVcTargetCps] = useState(3.95);
+  const [vcMinCps, setVcMinCps] = useState(3.7);
+  const [vcMaxDurationFactor, setVcMaxDurationFactor] = useState(1.05);
+  const [vcBenchmark, setVcBenchmark] = useState("");
+  const [vcNote, setVcNote] = useState("");
+  const [savingVoice, setSavingVoice] = useState(false);
 
   useEffect(() => {
     if (!previewAsset) return;
@@ -152,8 +171,64 @@ export function BrandKitPanel({
         .then((r) => r.text())
         .then((t) => setTextContent(t))
         .catch((err) => setTextContent("读取失败：" + err.message));
+    } else if (ptype === "audio") {
+      const cfg = voiceConfig || {};
+      const initRate = Number(cfg.speedRate) || 1.0;
+      setPreviewRate(initRate);
+      setVcSpeedRate(initRate);
+      setVcTargetCps(Number(cfg.targetCharsPerSec) || 3.95);
+      setVcMinCps(Number(cfg.minCharsPerSec) || 3.7);
+      setVcMaxDurationFactor(Number(cfg.maxDurationFactor) || 1.05);
+      setVcBenchmark(
+        cfg.benchmark ||
+          "金刚经 EP04（实测 3.95 字/秒 · 237 字/分，duration_factor=1.0）",
+      );
+      setVcNote(
+        cfg.note ||
+          "以原声自然语速（1.0x）和 EP04 节奏为全局基准；严禁在 index-voice-controls.json 中使用超过 1.05 的 duration_factor 拉慢语速。",
+      );
     }
-  }, [previewAsset]);
+  }, [previewAsset, voiceConfig]);
+
+  useEffect(() => {
+    if (modalAudioRef.current) {
+      modalAudioRef.current.playbackRate = previewRate;
+      modalAudioRef.current.preservesPitch = true;
+    }
+  }, [previewRate, previewAsset]);
+
+  function setCardPlaybackRate(assetId, rate) {
+    setCardRates((prev) => ({ ...prev, [assetId]: rate }));
+    const el = cardAudioRefs.current[assetId];
+    if (el) {
+      el.playbackRate = rate;
+      el.preservesPitch = true;
+    }
+  }
+
+  async function handleSaveGlobalVoiceConfig() {
+    if (!onSaveVoiceConfig || !previewAsset) return;
+    setSavingVoice(true);
+    try {
+      await onSaveVoiceConfig({
+        ...(voiceConfig || {}),
+        ttsEngine: voiceConfig?.ttsEngine || "IndexTTS-2.5",
+        referenceAssetId: previewAsset.id,
+        speedRate: Number(vcSpeedRate) || 1.0,
+        durationFactor: Number((1 / (Number(vcSpeedRate) || 1.0)).toFixed(2)),
+        maxDurationFactor: Number(vcMaxDurationFactor) || 1.05,
+        targetCharsPerSec: Number(vcTargetCps) || 3.95,
+        minCharsPerSec: Number(vcMinCps) || 3.7,
+        maxCharsPerSec: Number(voiceConfig?.maxCharsPerSec) || 4.3,
+        benchmark: vcBenchmark.trim(),
+        note: vcNote.trim(),
+      });
+    } catch (err) {
+      message.error(err.message);
+    } finally {
+      setSavingVoice(false);
+    }
+  }
 
   const filteredAssets = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -169,10 +244,8 @@ export function BrandKitPanel({
   }, [assets, query, kindFilter]);
 
   function resetAddForm() {
-    setSourceMode("upload");
     setKind("model_3d");
     setName("");
-    setFilePath("");
     setUsageNote("");
     setSelectedFile(null);
   }
@@ -185,49 +258,35 @@ export function BrandKitPanel({
 
   async function handleAddSubmit() {
     if (!name.trim()) return message.warning("请填写资产名称");
-    const useUpload = sourceMode === "upload";
-    if (useUpload && !selectedFile) {
-      return message.warning("请先选择要上传的资产文件");
-    }
-    if (!useUpload && !filePath.trim()) {
-      return message.warning("请填写资产本机绝对路径");
+    if (!selectedFile) {
+      return message.warning("请先选择资产文件");
     }
     setSubmitting(true);
     try {
-      let payload;
-      if (useUpload && selectedFile) {
-        const up = await uploadFileToOss(selectedFile, {
-          kind: "asset",
-          scope,
-          scopeId,
-        });
-        payload = {
-          scope,
-          scopeId,
-          kind,
-          name: name.trim(),
-          storageDriver: up.storageDriver || "local_fs",
-          storageKey: up.storageKey,
-          filePath: up.storageDriver === "local_fs" ? up.storageKey : undefined,
-          byteSize: up.byteSize,
-          contentHash: up.contentHash,
-          mimeType: up.mimeType,
-          usageNote: usageNote.trim(),
-        };
-      } else {
-        payload = {
-          scope,
-          scopeId,
-          kind,
-          name: name.trim(),
-          filePath: filePath.trim(),
-          usageNote: usageNote.trim(),
-        };
-      }
+      const up = await uploadFileToOss(selectedFile, {
+        kind: "asset",
+        scope,
+        scopeId,
+      });
+      const payload = {
+        scope,
+        scopeId,
+        kind,
+        name: name.trim(),
+        storageDriver: up.storageDriver || (ossEnabled ? "oss" : "local_fs"),
+        storageKey: up.storageKey,
+        filePath: up.storageDriver === "local_fs" ? up.storageKey : undefined,
+        byteSize: up.byteSize,
+        contentHash: up.contentHash,
+        mimeType: up.mimeType,
+        usageNote: usageNote.trim(),
+      };
       await api("/api/assets", "POST", payload);
       resetAddForm();
       setAddOpen(false);
-      message.success("资产已登记");
+      message.success(
+        `资产已${ossEnabled ? "上传至 OSS 并" : "保存到本地并"}登记`,
+      );
       await onChanged?.();
     } catch (err) {
       message.error(err.message);
@@ -357,16 +416,51 @@ export function BrandKitPanel({
                           </div>
                         ) : ptype === "audio" ? (
                           <div
-                            className="flex w-full flex-col items-center justify-center gap-2.5 px-4"
+                            className="flex w-full flex-col items-center justify-center gap-2 px-4"
                             onClick={(e) => e.stopPropagation()}
                           >
-                            <CustomerServiceOutlined className="text-2xl text-white/80" />
+                            <div className="flex items-center gap-2">
+                              <CustomerServiceOutlined className="text-xl text-white/80" />
+                              {a.kind === "voice" && voiceConfig ? (
+                                <span className="rounded-full bg-amber-400/20 px-2 py-0.5 text-[11px] font-medium text-amber-200">
+                                  AI 基准 {Number(voiceConfig.speedRate || 1).toFixed(2)}x · {voiceConfig.targetCharsPerSec || 3.95} 字/秒
+                                </span>
+                              ) : null}
+                            </div>
                             <audio
+                              ref={(el) => {
+                                cardAudioRefs.current[a.id] = el;
+                                if (el) {
+                                  const r = cardRates[a.id] ?? Number(voiceConfig?.speedRate || 1.0);
+                                  el.playbackRate = r;
+                                  el.preservesPitch = true;
+                                }
+                              }}
                               controls
                               preload="metadata"
                               src={mediaUrl}
                               className="h-8 w-full"
                             />
+                            <div className="flex flex-wrap items-center justify-center gap-1">
+                              {SPEED_PRESETS.map((r) => {
+                                const cur = cardRates[a.id] ?? Number(voiceConfig?.speedRate || 1.0);
+                                const active = Math.abs(cur - r) < 0.01;
+                                return (
+                                  <button
+                                    key={r}
+                                    type="button"
+                                    onClick={() => setCardPlaybackRate(a.id, r)}
+                                    className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-mono transition-colors ${
+                                      active
+                                        ? "bg-white text-neutral-950 font-semibold"
+                                        : "bg-white/10 text-white/75 hover:bg-white/20"
+                                    }`}
+                                  >
+                                    {r}x
+                                  </button>
+                                );
+                              })}
+                            </div>
                           </div>
                         ) : (
                           <div className="flex flex-col items-center gap-1 text-white/70">
@@ -422,15 +516,17 @@ export function BrandKitPanel({
                           <Button
                             size="small"
                             type="text"
-                            icon={<EyeOutlined />}
+                            icon={ptype === "audio" && a.kind === "voice" && onSaveVoiceConfig ? <ThunderboltOutlined /> : <EyeOutlined />}
                             className="!px-1.5 !text-xs !text-neutral-700 hover:!text-neutral-950"
                             onClick={() => setPreviewAsset(a)}
                           >
                             {ptype === "3d"
                               ? "3D 预览"
-                              : ptype === "audio"
-                                ? "弹窗试听"
-                                : "预览详情"}
+                              : ptype === "audio" && a.kind === "voice" && onSaveVoiceConfig
+                                ? "语速预览与配置"
+                                : ptype === "audio"
+                                  ? "变速试听"
+                                  : "预览详情"}
                           </Button>
                           <Space size={2}>
                             <Tooltip title="下载原文件">
@@ -484,7 +580,7 @@ export function BrandKitPanel({
         open={addOpen}
         onCancel={handleCloseAdd}
         onOk={handleAddSubmit}
-        okText={sourceMode === "upload" ? "上传并登记" : "登记资产"}
+        okText={ossEnabled ? "上传至 OSS 并登记" : "保存到本地并登记"}
         cancelText="取消"
         confirmLoading={submitting}
         maskClosable={!submitting}
@@ -492,8 +588,11 @@ export function BrandKitPanel({
         title={
           <div className="flex items-center gap-2">
             <span>新增 Brand Kit 资产</span>
-            <Tag color="default" className="!m-0 !text-[11px]">
-              {ossEnabled ? "阿里云 OSS" : "本地存储"}
+            <Tag
+              color={ossEnabled ? "green" : "default"}
+              className="!m-0 !text-[11px]"
+            >
+              {ossEnabled ? "当前存储：阿里云 OSS" : "当前存储：本地路径"}
             </Tag>
           </div>
         }
@@ -503,72 +602,57 @@ export function BrandKitPanel({
             <span className="text-xs font-medium text-neutral-600">
               资产文件 <span className="text-red-500">*</span>
             </span>
-            <Segmented
-              size="small"
-              value={sourceMode}
-              onChange={setSourceMode}
-              options={[
-                {
-                  label: ossEnabled ? "选择文件直传 OSS" : "选择本地文件上传",
-                  value: "upload",
-                },
-                { label: "填写本机路径", value: "local" },
-              ]}
-            />
+            <span className="text-[11px] text-neutral-400">
+              {ossEnabled
+                ? "已开启 OSS，选中文件后自动直传云端"
+                : "未开启 OSS，选中文件后自动保存至本地路径"}
+            </span>
           </div>
 
-          {sourceMode === "upload" ? (
-            selectedFile ? (
-              <div className="flex items-center justify-between rounded-lg border border-neutral-200 bg-neutral-50 px-3.5 py-2.5">
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <FileOutlined className="text-base text-neutral-600" />
-                  <div className="min-w-0">
-                    <div className="truncate text-sm font-medium text-neutral-900">
-                      {selectedFile.name}
-                    </div>
-                    <div className="text-xs text-neutral-400">
-                      {formatBytes(selectedFile.size)}
-                    </div>
+          {selectedFile ? (
+            <div className="flex items-center justify-between rounded-lg border border-neutral-200 bg-neutral-50 px-3.5 py-2.5">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <FileOutlined className="text-base text-neutral-600" />
+                <div className="min-w-0">
+                  <div className="truncate text-sm font-medium text-neutral-900">
+                    {selectedFile.name}
+                  </div>
+                  <div className="text-xs text-neutral-400">
+                    {formatBytes(selectedFile.size)}
                   </div>
                 </div>
-                <Button
-                  size="small"
-                  type="text"
-                  danger
-                  icon={<DeleteOutlined />}
-                  onClick={() => setSelectedFile(null)}
-                >
-                  重选
-                </Button>
               </div>
-            ) : (
-              <Upload.Dragger
-                maxCount={1}
-                showUploadList={false}
-                beforeUpload={(file) => {
-                  setSelectedFile(file);
-                  if (!name) setName(file.name.replace(/\.[^.]+$/, ""));
-                  setKind(guessKindFromFilename(file.name));
-                  return false;
-                }}
+              <Button
+                size="small"
+                type="text"
+                danger
+                icon={<DeleteOutlined />}
+                onClick={() => setSelectedFile(null)}
               >
-                <p className="mb-1 text-2xl text-neutral-400">
-                  <CloudUploadOutlined />
-                </p>
-                <p className="mb-0.5 text-sm font-medium text-neutral-800">
-                  点击或拖拽资产文件到此处
-                </p>
-                <p className="m-0 text-xs text-neutral-400">
-                  支持 .glb 3D 模型、音色/音效、图片、参考视频等，自动识别资产类型
-                </p>
-              </Upload.Dragger>
-            )
+                重选
+              </Button>
+            </div>
           ) : (
-            <Input
-              value={filePath}
-              onChange={(e) => setFilePath(e.target.value)}
-              placeholder="/Volumes/.../model.glb 或音频/图片绝对路径"
-            />
+            <Upload.Dragger
+              maxCount={1}
+              showUploadList={false}
+              beforeUpload={(file) => {
+                setSelectedFile(file);
+                if (!name) setName(file.name.replace(/\.[^.]+$/, ""));
+                setKind(guessKindFromFilename(file.name));
+                return false;
+              }}
+            >
+              <p className="mb-1 text-2xl text-neutral-400">
+                <CloudUploadOutlined />
+              </p>
+              <p className="mb-0.5 text-sm font-medium text-neutral-800">
+                点击或拖拽资产文件到此处
+              </p>
+              <p className="m-0 text-xs text-neutral-400">
+                支持 .glb 3D 模型、音色/音效、图片、参考视频等，自动识别资产类型
+              </p>
+            </Upload.Dragger>
           )}
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -696,13 +780,177 @@ export function BrandKitPanel({
               className="block max-h-[68vh] w-full rounded-lg bg-black"
             />
           ) : previewType === "audio" ? (
-            <div className="flex items-center justify-center rounded-lg bg-neutral-950 px-6 py-10">
-              <audio
-                src={previewUrl}
-                controls
-                autoPlay
-                className="w-full max-w-lg"
-              />
+            <div className="space-y-4">
+              <div className="rounded-xl bg-neutral-950 px-6 py-6 text-white">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs text-white/70">
+                    原声参考实时变速试听（保持音高不变）
+                  </span>
+                  <span className="rounded-full bg-white/10 px-2.5 py-0.5 font-mono text-xs font-semibold text-amber-300">
+                    {previewRate.toFixed(2)}x · 预估约 {(BASE_REF_CPS * previewRate).toFixed(2)} 字/秒（{Math.round(BASE_REF_CPS * previewRate * 60)} 字/分）
+                  </span>
+                </div>
+                <audio
+                  ref={modalAudioRef}
+                  src={previewUrl}
+                  controls
+                  autoPlay
+                  onLoadedMetadata={(e) => {
+                    e.currentTarget.playbackRate = previewRate;
+                    e.currentTarget.preservesPitch = true;
+                  }}
+                  className="w-full"
+                />
+                <div className="mt-4 flex flex-wrap items-center gap-3">
+                  <div className="flex flex-wrap gap-1.5">
+                    {SPEED_PRESETS.map((r) => (
+                      <button
+                        key={r}
+                        type="button"
+                        onClick={() => {
+                          setPreviewRate(r);
+                          setVcSpeedRate(r);
+                          setVcTargetCps(Number((BASE_REF_CPS * r).toFixed(2)));
+                        }}
+                        className={`cursor-pointer rounded-md px-2.5 py-1 font-mono text-xs transition-colors ${
+                          Math.abs(previewRate - r) < 0.01
+                            ? "bg-white text-neutral-950 font-semibold"
+                            : "bg-white/10 text-white/80 hover:bg-white/20"
+                        }`}
+                      >
+                        {r}x
+                      </button>
+                    ))}
+                  </div>
+                  <div className="min-w-[180px] flex-1 px-2">
+                    <Slider
+                      min={0.8}
+                      max={1.4}
+                      step={0.05}
+                      value={previewRate}
+                      tooltip={{ formatter: (v) => `${Number(v).toFixed(2)}x` }}
+                      onChange={(v) => {
+                        setPreviewRate(v);
+                        setVcSpeedRate(v);
+                        setVcTargetCps(Number((BASE_REF_CPS * v).toFixed(2)));
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {scope === "persona" && previewAsset.kind === "voice" && onSaveVoiceConfig ? (
+                <div className="rounded-xl border border-neutral-200 bg-neutral-50/70 p-4">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-sm font-semibold text-neutral-900">
+                        全局 AI 配音语速基准（通过 MCP 下发给所有视频制作任务）
+                      </div>
+                      <div className="text-xs text-neutral-500">
+                        此音频为原声参考；下方配置定义 AI 克隆配音时的目标倍速、语速下限与 duration_factor 红线。
+                      </div>
+                    </div>
+                    <Button
+                      type="primary"
+                      size="small"
+                      loading={savingVoice}
+                      onClick={handleSaveGlobalVoiceConfig}
+                    >
+                      保存为全局语速配置
+                    </Button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                    <div>
+                      <label className="mb-1 block text-xs text-neutral-500">
+                        目标倍速 (speedRate)
+                      </label>
+                      <InputNumber
+                        size="small"
+                        min={0.8}
+                        max={1.4}
+                        step={0.05}
+                        value={vcSpeedRate}
+                        onChange={(v) => {
+                          const val = Number(v) || 1.0;
+                          setVcSpeedRate(val);
+                          setPreviewRate(val);
+                          setVcTargetCps(Number((BASE_REF_CPS * val).toFixed(2)));
+                        }}
+                        addonAfter="x"
+                        className="w-full"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs text-neutral-500">
+                        目标语速 (字/秒)
+                      </label>
+                      <InputNumber
+                        size="small"
+                        min={2.5}
+                        max={6.0}
+                        step={0.05}
+                        value={vcTargetCps}
+                        onChange={(v) => setVcTargetCps(Number(v) || 3.95)}
+                        className="w-full"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs text-neutral-500">
+                        最低语速警戒 (字/秒)
+                      </label>
+                      <InputNumber
+                        size="small"
+                        min={2.0}
+                        max={5.0}
+                        step={0.05}
+                        value={vcMinCps}
+                        onChange={(v) => setVcMinCps(Number(v) || 3.7)}
+                        className="w-full"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs text-neutral-500">
+                        duration_factor 上限
+                      </label>
+                      <InputNumber
+                        size="small"
+                        min={0.8}
+                        max={1.2}
+                        step={0.05}
+                        value={vcMaxDurationFactor}
+                        onChange={(v) => setVcMaxDurationFactor(Number(v) || 1.05)}
+                        className="w-full"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-xs text-neutral-500">
+                        标杆参考集
+                      </label>
+                      <Input
+                        size="small"
+                        value={vcBenchmark}
+                        onChange={(e) => setVcBenchmark(e.target.value)}
+                        placeholder="如：金刚经 EP04（实测 3.95 字/秒）"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs text-neutral-500">
+                        给 AI 的语速执行规范
+                      </label>
+                      <Input
+                        size="small"
+                        value={vcNote}
+                        onChange={(e) => setVcNote(e.target.value)}
+                        placeholder="如：禁止使用 duration_factor > 1.05 拉慢语速"
+                      />
+                    </div>
+                  </div>
+                </div>
+              ) : null}
             </div>
           ) : previewType === "text" ? (
             <pre className="max-h-[64vh] overflow-auto whitespace-pre-wrap rounded-lg border border-neutral-200 bg-neutral-50 p-4 font-mono text-xs">

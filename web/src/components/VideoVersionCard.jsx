@@ -51,7 +51,7 @@ export function VideoVersionCard({
     >
       <div
         className={`relative cursor-pointer overflow-hidden bg-neutral-900 ${
-          landscape ? "aspect-[16/10]" : "aspect-[9/14]"
+          landscape ? "aspect-[4/3]" : "aspect-[3/4]"
         }`}
         onMouseEnter={handleEnter}
         onMouseLeave={handleLeave}

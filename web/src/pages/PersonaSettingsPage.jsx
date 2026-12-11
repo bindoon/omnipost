@@ -182,6 +182,7 @@ export function PersonaSettingsPage({ persona, health, onReloadAll }) {
         .map(([k]) => k);
       await api(`/api/personas/${encodeURIComponent(persona.id)}`, "PATCH", {
         publishConfig: {
+          ...(persona.publishConfig || {}),
           defaultPlatforms,
           defaultMode,
           defaultAiGenerated,
@@ -196,6 +197,17 @@ export function PersonaSettingsPage({ persona, health, onReloadAll }) {
     } finally {
       setSavingChannels(false);
     }
+  }
+
+  async function handleSaveVoiceConfig(nextVoiceConfig) {
+    await api(`/api/personas/${encodeURIComponent(persona.id)}`, "PATCH", {
+      publishConfig: {
+        ...(persona.publishConfig || {}),
+        voiceConfig: nextVoiceConfig,
+      },
+    });
+    await onReloadAll?.();
+    message.success("全局 AI 配音语速配置已保存");
   }
 
   const mcpUrl = `${location.origin}/mcp`;
@@ -518,6 +530,8 @@ export function PersonaSettingsPage({ persona, health, onReloadAll }) {
               title="账号级 Brand Kit 资产（跨系列通用：片头/片尾、叮音效、克隆音色）"
               assets={persona.assets || []}
               ossEnabled={Boolean(health?.ossEnabled)}
+              voiceConfig={persona.publishConfig?.voiceConfig}
+              onSaveVoiceConfig={handleSaveVoiceConfig}
               onChanged={onReloadAll}
             />
           </div>

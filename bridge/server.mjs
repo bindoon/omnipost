@@ -2,6 +2,7 @@ import http from "node:http";
 import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import os from "node:os";
 import crypto from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import {
@@ -172,6 +173,7 @@ export async function startBridge({
   let worker = null,
     active = null,
     replacing = null,
+    checkingPublished = null,
     closing = false,
     seenAt = 0,
     persistence = Promise.resolve();
@@ -296,6 +298,35 @@ export async function startBridge({
     });
   }
 
+  async function requestCheckPublished(jobId, platform) {
+    const assigned = worker;
+    const requestId = crypto.randomUUID();
+    return new Promise((resolve) => {
+      const finish = (result) => {
+        if (checkingPublished?.requestId !== requestId) return;
+        clearTimeout(timeout);
+        checkingPublished = null;
+        resolve(result);
+      };
+      const timeout = setTimeout(
+        () => finish({ ok: false, error: "核对超时，请稍后重试" }),
+        45000,
+      );
+      checkingPublished = { assigned, requestId, jobId, finish };
+      assigned.send(
+        JSON.stringify({
+          type: "check-published",
+          requestId,
+          id: jobId,
+          platform,
+        }),
+        (error) => {
+          if (error) finish({ ok: false, error: "未能联系 Chrome 扩展" });
+        },
+      );
+    });
+  }
+
   async function dispatch() {
     if (
       !worker ||
@@ -382,6 +413,128 @@ export async function startBridge({
           const job = jobs.get(item.jobId);
           return { ...item, job: job ? summarizeJob(view(job)) : null };
         }),
+      };
+    },
+    async pullProjectAssets(userId, opts = {}) {
+      if (!opts.project) throw httpError(400, "project 参数不能为空");
+      const ctx = await studio.getProjectContext(userId, opts.project);
+      const rootDir = path.resolve(
+        opts.targetDir ||
+          process.env.OMNIPOST_ASSETS_DIR ||
+          path.join(os.homedir(), ".omnipost", "assets"),
+      );
+      const kindFilter =
+        Array.isArray(opts.kinds) && opts.kinds.length
+          ? new Set(opts.kinds.map((k) => String(k).trim()).filter(Boolean))
+          : null;
+      const safeName = (raw, fallback) =>
+        String(raw || fallback || "file")
+          .replace(/[/\\:*?"<>|\0]+/g, "-")
+          .replace(/\.{2,}/g, ".")
+          .trim()
+          .slice(0, 120) || "file";
+      const resolveAssetFilename = (asset) => {
+        const keyExt = path.extname(asset.storageKey || "");
+        let base = safeName(asset.name, path.basename(asset.storageKey || asset.id));
+        if (keyExt && !base.toLowerCase().endsWith(keyExt.toLowerCase())) {
+          base += keyExt;
+        }
+        return base;
+      };
+      const personaId = safeName(ctx.persona?.id || "default", "default");
+      const projectSlug = safeName(ctx.project?.slug || ctx.project?.id || "project", "project");
+      const allAssets = [
+        ...(ctx.assets?.persona || []),
+        ...(ctx.assets?.project || []),
+      ].filter((a) => !kindFilter || kindFilter.has(a.kind));
+
+      const results = [];
+      const summary = { total: allAssets.length, cached: 0, downloaded: 0, local: 0, missing: 0 };
+      const usedPaths = new Set();
+
+      for (const asset of allAssets) {
+        const scopeDir =
+          asset.scope === "persona"
+            ? path.join(rootDir, "persona", personaId, safeName(asset.kind, "other"))
+            : path.join(rootDir, "projects", projectSlug, safeName(asset.kind, "other"));
+        let fileName = resolveAssetFilename(asset);
+        let targetPath = path.join(scopeDir, fileName);
+        if (usedPaths.has(targetPath)) {
+          const ext = path.extname(fileName);
+          const stem = path.basename(fileName, ext);
+          targetPath = path.join(scopeDir, `${stem}-${asset.id.slice(0, 6)}${ext}`);
+        }
+        usedPaths.add(targetPath);
+
+        const dl = studio.storage
+          ? await studio.storage.downloadToPath(
+              asset.storageDriver,
+              asset.storageKey,
+              targetPath,
+              { byteSize: asset.byteSize },
+            )
+          : { status: "local", localPath: asset.storageKey, byteSize: asset.byteSize || 0 };
+
+        if (summary[dl.status] !== undefined) summary[dl.status] += 1;
+        results.push({
+          id: asset.id,
+          scope: asset.scope,
+          kind: asset.kind,
+          name: asset.name,
+          usageNote: asset.usageNote || "",
+          status: dl.status,
+          localPath: dl.localPath,
+          byteSize: dl.byteSize,
+        });
+      }
+
+      let lexicon = null;
+      if (opts.includeLexicon !== false) {
+        const merged = await studio.getMergedLexicon(userId, ctx.project.id);
+        const lexPath = path.join(rootDir, "projects", projectSlug, "pronunciation-lexicon.json");
+        const nextJson = JSON.stringify(merged, null, 2) + "\n";
+        const prevJson = await fs.readFile(lexPath, "utf8").catch(() => null);
+        if (prevJson === nextJson) {
+          lexicon = { status: "cached", localPath: lexPath, count: merged.entries?.length || 0 };
+        } else {
+          await fs.mkdir(path.dirname(lexPath), { recursive: true });
+          await fs.writeFile(lexPath, nextJson, "utf8");
+          lexicon = { status: "updated", localPath: lexPath, count: merged.entries?.length || 0 };
+        }
+      }
+
+      let templateVideo = null;
+      if (opts.includeTemplateVideo && ctx.templateEpisode?.activeVideo) {
+        const tv = ctx.templateEpisode.activeVideo;
+        const ext = path.extname(tv.storageKey || "") || ".mp4";
+        const tvPath = path.join(
+          rootDir,
+          "projects",
+          projectSlug,
+          "template",
+          `ep${ctx.templateEpisode.episodeNo || 0}-v${tv.versionNo || 1}${ext}`,
+        );
+        const dl = studio.storage
+          ? await studio.storage.downloadToPath(tv.storageDriver, tv.storageKey, tvPath, {
+              byteSize: tv.byteSize,
+            })
+          : { status: "local", localPath: tv.storageKey, byteSize: tv.byteSize || 0 };
+        templateVideo = {
+          episodeId: ctx.templateEpisode.id,
+          title: ctx.templateEpisode.title,
+          versionId: tv.id,
+          versionNo: tv.versionNo,
+          ...dl,
+        };
+      }
+
+      return {
+        rootDir,
+        project: ctx.project,
+        summary,
+        lexicon,
+        assets: results,
+        ...(templateVideo ? { templateVideo } : {}),
       };
     },
     async publishEpisode(userId, episodeId, opts = {}) {
@@ -591,6 +744,45 @@ export async function startBridge({
       worker.send(JSON.stringify({ type: "open", id, platform: key }));
       return { ok: true };
     },
+    async checkPublished({ jobId, platforms } = {}) {
+      if (!worker || worker.readyState !== WebSocket.OPEN) {
+        throw httpError(409, "Chrome 扩展未连接，无法自动核对各平台发布状态");
+      }
+      if (!workerCapabilities.includes("check-published")) {
+        throw httpError(409, "请先在 chrome://extensions 刷新 Omnipost 扩展以启用自动核对");
+      }
+      const targetJobs = jobId
+        ? [jobs.get(jobId)].filter(Boolean)
+        : [...jobs.values()].filter((j) => j.kind !== "x_reply");
+      if (!targetJobs.length) {
+        return { ok: true, checked: [], matchedCount: 0, jobs: service.listJobs() };
+      }
+      // One check per distinct platform checks ALL jobs on that platform inside the extension
+      const byPlatform = new Map();
+      for (const j of targetJobs) {
+        const plats =
+          Array.isArray(platforms) && platforms.length
+            ? platforms.filter((p) => j.platforms.includes(p))
+            : j.platforms;
+        for (const p of plats) {
+          if (!byPlatform.has(p)) byPlatform.set(p, j.id);
+        }
+      }
+      const checked = [];
+      let matchedCount = 0;
+      for (const [platform, sampleJobId] of byPlatform.entries()) {
+        const res = await requestCheckPublished(sampleJobId, platform);
+        checked.push({ platform, jobId: sampleJobId, ...res });
+        if (res.matchedCount) matchedCount += res.matchedCount;
+        else if (res.found) matchedCount += 1;
+      }
+      return {
+        ok: true,
+        checked,
+        matchedCount,
+        jobs: service.listJobs(),
+      };
+    },
     async replaceVideo(id, key, workId) {
       const j = jobs.get(id);
       if (!j) throw httpError(404, "Job not found");
@@ -794,8 +986,19 @@ export async function startBridge({
         const created = await service.createJob(incoming);
         return reply(res, created.status, created.value);
       }
+      if (req.method === "POST" && url.pathname === "/jobs/check-published") {
+        const payload = await body(req).catch(() => ({}));
+        return reply(
+          res,
+          200,
+          await service.checkPublished({
+            jobId: payload.jobId,
+            platforms: payload.platforms,
+          }),
+        );
+      }
       const match =
-        /^\/jobs\/([\w-]+)(?:\/(assets|retry|open|replace-video)(?:\/([\w-]+))?)?$/.exec(
+        /^\/jobs\/([\w-]+)(?:\/(assets|retry|open|replace-video|check-published)(?:\/([\w-]+))?)?$/.exec(
           url.pathname,
         );
       if (!match) return reply(res, 404, { error: "Not found" });
@@ -843,6 +1046,17 @@ export async function startBridge({
       if (action === "replace-video" && req.method === "POST") {
         const { workId } = await body(req);
         return reply(res, 200, await service.replaceVideo(id, key, workId));
+      }
+      if (action === "check-published" && req.method === "POST") {
+        const payload = await body(req).catch(() => ({}));
+        return reply(
+          res,
+          200,
+          await service.checkPublished({
+            jobId: id,
+            platforms: key ? [key] : payload.platforms,
+          }),
+        );
       }
       reply(res, 404, { error: "Not found" });
     } catch (e) {
@@ -922,6 +1136,30 @@ export async function startBridge({
             );
           if (m.type === "ping") {
             ws.send(JSON.stringify({ type: "pong" }));
+            return;
+          }
+          if (m.type === "published-sync") {
+            const j = jobs.get(m.id);
+            if (j) {
+              if (m.published && typeof m.published === "object") {
+                j.published = { ...(j.published || {}), ...m.published };
+              }
+              if (m.checks && typeof m.checks === "object") {
+                j.checks = { ...(j.checks || {}), ...m.checks };
+              }
+              await save(j);
+            }
+            return;
+          }
+          if (m.type === "check-published-result") {
+            if (
+              checkingPublished?.assigned === ws &&
+              checkingPublished.requestId === m.requestId
+            ) {
+              checkingPublished.finish(
+                m.result || { ok: false, error: "核对未返回结果" },
+              );
+            }
             return;
           }
           if (m.type === "replace-video-result") {

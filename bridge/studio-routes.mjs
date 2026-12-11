@@ -342,6 +342,21 @@ export async function handleStudioRoute(
     return true;
   }
   if (
+    (m = /^\/api\/projects\/([^/]+)\/pull-assets$/.exec(url.pathname)) &&
+    req.method === "POST"
+  ) {
+    const payload = await body(req);
+    reply(
+      res,
+      200,
+      await service.pullProjectAssets(userId, {
+        ...payload,
+        project: decodeURIComponent(m[1]),
+      }),
+    );
+    return true;
+  }
+  if (
     (m = /^\/api\/projects\/([^/]+)\/lexicon$/.exec(url.pathname)) &&
     req.method === "GET"
   ) {

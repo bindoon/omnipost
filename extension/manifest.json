@@ -31,6 +31,5 @@
   },
   "side_panel": { "default_path": "panel.html" },
   "background": { "service_worker": "background.js", "type": "module" },
-  "action": { "default_title": "打开发布工作台" },
-  "options_page": "workbench.html"
+  "action": { "default_title": "打开发布侧边栏 / 工作台" }
 }

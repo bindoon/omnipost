@@ -28,19 +28,12 @@ await fs.cp(
   { recursive: true },
 );
 const dist = new URL("./dist/", import.meta.url);
-await Promise.all([
-  compileCss(
-    new URL("./extension/panel.css", import.meta.url).pathname,
-    new URL("panel.css", dist).pathname,
-  ),
-  compileCss(
-    new URL("./extension/workbench.css", import.meta.url).pathname,
-    new URL("workbench.css", dist).pathname,
-  ),
-]);
+await compileCss(
+  new URL("./extension/panel.css", import.meta.url).pathname,
+  new URL("panel.css", dist).pathname,
+);
 await build({
   entryPoints: {
-    workbench: new URL("./extension/workbench.js", import.meta.url).pathname,
     panel: new URL("./extension/panel.js", import.meta.url).pathname,
   },
   outdir: new URL("./dist", import.meta.url).pathname,

@@ -127,8 +127,18 @@ export async function importTask(kind, source, opts = {}) {
 
 export function summarizeJob(job) {
   if (!job?.id || !job?.results) return job;
-  const { id, kind, title, platforms, mode, createdAt, results, targetUrl } =
-    job;
+  const {
+    id,
+    kind,
+    title,
+    platforms,
+    mode,
+    createdAt,
+    results,
+    targetUrl,
+    published,
+    checks,
+  } = job;
   return {
     id,
     kind,
@@ -140,5 +150,7 @@ export function summarizeJob(job) {
     results,
     ...(job.schedule ? { schedule: job.schedule } : {}),
     ...(targetUrl ? { targetUrl } : {}),
+    ...(published ? { published } : {}),
+    ...(checks ? { checks } : {}),
   };
 }

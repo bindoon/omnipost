@@ -179,41 +179,66 @@ export function getEpisodePlatformStatuses(episode, videoVersionId = null) {
   const map = new Map();
   if (!episode) return [];
 
+  const isActiveVersion =
+    !videoVersionId || episode.activeVideoVersionId === videoVersionId;
+
   // 1. Live publish records (oldest -> newest so newer overrides older)
   const publishes = [...(episode.publishes || [])].reverse();
   for (const pub of publishes) {
-    if (videoVersionId && pub.videoVersionId !== videoVersionId) continue;
+    if (
+      videoVersionId &&
+      pub.videoVersionId &&
+      pub.videoVersionId !== videoVersionId
+    ) {
+      continue;
+    }
+    if (videoVersionId && !pub.videoVersionId && !isActiveVersion) {
+      continue;
+    }
     const results = pub.job?.results || {};
-    const plats =
-      Object.keys(results).length > 0
-        ? Object.keys(results)
-        : Array.isArray(pub.platforms)
-          ? pub.platforms
-          : [];
+    const publishedMap = pub.job?.published || {};
+    const checksMap = pub.job?.checks || {};
+    const plats = [
+      ...new Set([
+        ...Object.keys(results),
+        ...Object.keys(publishedMap),
+        ...(Array.isArray(pub.platforms) ? pub.platforms : []),
+      ]),
+    ];
     for (const plat of plats) {
       const r = results[plat];
-      const state = r?.state || (pub.scheduleAt ? "scheduled" : "ready");
+      const pubTs = publishedMap[plat];
+      const check = checksMap[plat];
+      const state = pubTs
+        ? "published"
+        : r?.state || (pub.scheduleAt ? "scheduled" : "ready");
       map.set(plat, {
         platform: plat,
         state,
         source: "job",
-        at: pub.scheduleAt || r?.updatedAt || pub.createdAt || "",
-        message: r?.message || "",
+        jobId: pub.jobId,
+        at: pubTs || pub.scheduleAt || r?.updatedAt || pub.createdAt || "",
+        scheduleAt: pub.scheduleAt || r?.scheduledAt || "",
+        likes: Number.isFinite(check?.likes) ? check.likes : null,
+        href: check?.href || "",
+        message: r?.message || (check?.reason && !pubTs ? check.reason : ""),
       });
     }
   }
 
-  // 2. Manual published marks (episode-level only, stored in platformOverrides.published)
-  if (!videoVersionId) {
+  // 2. Manual published marks (shown on episode level and on the active video version)
+  if (isActiveVersion) {
     const manual = episode.platformOverrides?.published || {};
     for (const [plat, ts] of Object.entries(manual)) {
       if (!ts) continue;
+      const prev = map.get(plat);
       map.set(plat, {
+        ...(prev || {}),
         platform: plat,
         state: "published",
-        source: "manual",
-        at: typeof ts === "string" ? ts : "",
-        message: "已标记发布",
+        source: prev?.source || "manual",
+        at: typeof ts === "string" ? ts : prev?.at || "",
+        message: prev?.message || "已标记发布",
       });
     }
   }

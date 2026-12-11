@@ -96,7 +96,7 @@ export const MCP_TOOLS = [
   {
     name: "omnipost_upsert_project",
     description:
-      "Create or update a content series/project, including its styleRecipe (structure/rhythm rules) and optional templateEpisodeId (benchmark video template).",
+      "Create or update a content series/project, including its styleRecipe (Playbook rules), optional voiceConfig (inheritGlobal or series-level speech rate override), and optional templateEpisodeId (benchmark video template).",
     inputSchema: {
       type: "object",
       properties: {
@@ -111,6 +111,11 @@ export const MCP_TOOLS = [
           type: "string",
           description: "Markdown rules describing intro/outro structure, pacing, SFX cues.",
         },
+        voiceConfig: {
+          type: "object",
+          description:
+            "Optional series voice speed config: { inheritGlobal?: boolean, speedRate?: number, durationFactor?: number, maxDurationFactor?: number, targetCharsPerSec?: number, minCharsPerSec?: number, maxCharsPerSec?: number, benchmark?: string, note?: string }.",
+        },
         templateEpisodeId: {
           type: "string",
           description: "Optional episode ID designated as the benchmark template for this series.",
@@ -124,7 +129,7 @@ export const MCP_TOOLS = [
   {
     name: "omnipost_get_project_context",
     description:
-      "One-shot creative context for a project: returns Persona Soul + Project Style Recipe + Benchmark Template Episode + Persona & Project Brand Kit Assets (with usageNote & file paths) + Episodes list.",
+      "One-shot creative context for a project: returns Persona Soul + Project Playbook (styleRecipe) + Resolved Voice Speed Config (voiceConfig: global persona default merged with series override + reference voice asset) + Benchmark Template Episode + Persona & Project Brand Kit Assets + Episodes list.",
     inputSchema: {
       type: "object",
       properties: {
@@ -367,6 +372,42 @@ export const MCP_TOOLS = [
         id: { type: "string", description: "Asset ID." },
       },
       required: ["id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "omnipost_pull_assets",
+    description:
+      "Idempotently pull Brand Kit assets (voice references, 3D models, SFX, intro/outro, reference images/videos) and merged pronunciation lexicon for a project into the local standard directory (~/.omnipost/assets by default). Skips any file that already exists locally with matching size so assets are never downloaded twice.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project: {
+          type: "string",
+          description: "Project ID or slug (e.g. 'diamond-sutra', 'meridian-rivers').",
+        },
+        targetDir: {
+          type: "string",
+          description: "Optional local asset root directory. Defaults to ~/.omnipost/assets (or OMNIPOST_ASSETS_DIR).",
+        },
+        kinds: {
+          type: "array",
+          items: {
+            type: "string",
+            enum: ["model_3d", "sfx", "intro", "outro", "voice", "reference_video", "image", "other"],
+          },
+          description: "Optional filter of asset kinds to pull; omit to pull all persona + project assets.",
+        },
+        includeLexicon: {
+          type: "boolean",
+          description: "Write/update local pronunciation-lexicon.json (default true).",
+        },
+        includeTemplateVideo: {
+          type: "boolean",
+          description: "Also pull the project's benchmark template episode video (default false).",
+        },
+      },
+      required: ["project"],
       additionalProperties: false,
     },
   },
@@ -710,6 +751,8 @@ export function createMcpHandler(service) {
         return await service.studio.upsertAsset(userId, args);
       case "omnipost_delete_asset":
         return await service.studio.deleteAsset(userId, args.id);
+      case "omnipost_pull_assets":
+        return await service.pullProjectAssets(userId, args);
       case "omnipost_get_lexicon":
         if (args.projectId) {
           return await service.studio.getMergedLexicon(userId, args.projectId);

@@ -73,6 +73,11 @@ export function ProjectsPage({
   const [projDesc, setProjDesc] = useState("");
   const [projRecipe, setProjRecipe] = useState("");
   const [projTemplateId, setProjTemplateId] = useState("");
+  const [projVoiceInherit, setProjVoiceInherit] = useState(true);
+  const [projVoiceSpeed, setProjVoiceSpeed] = useState(1.0);
+  const [projVoiceCps, setProjVoiceCps] = useState(3.95);
+  const [projVoiceMaxDf, setProjVoiceMaxDf] = useState(1.05);
+  const [projVoiceNote, setProjVoiceNote] = useState("");
 
   // Script edit state
   const [selectedScriptId, setSelectedScriptId] = useState(null);
@@ -100,6 +105,13 @@ export function ProjectsPage({
     setProjDesc(data.description || "");
     setProjRecipe(data.styleRecipe || "");
     setProjTemplateId(data.templateEpisodeId || "");
+    const globalVc = persona?.publishConfig?.voiceConfig || {};
+    const pVc = data.voiceConfig || {};
+    setProjVoiceInherit(pVc.inheritGlobal !== false);
+    setProjVoiceSpeed(Number(pVc.speedRate ?? globalVc.speedRate ?? 1.0));
+    setProjVoiceCps(Number(pVc.targetCharsPerSec ?? globalVc.targetCharsPerSec ?? 3.95));
+    setProjVoiceMaxDf(Number(pVc.maxDurationFactor ?? globalVc.maxDurationFactor ?? 1.05));
+    setProjVoiceNote(pVc.note ?? globalVc.note ?? "");
     if (data.slug === "diamond-sutra") setVideoAspect("landscape");
     else setVideoAspect("portrait");
     return data;
@@ -194,22 +206,68 @@ export function ProjectsPage({
       )
     : allEpisodes;
 
-  async function handleSavePlaybook() {
+  function buildProjectVoicePayload() {
+    if (projVoiceInherit) {
+      return { inheritGlobal: true };
+    }
+    return {
+      inheritGlobal: false,
+      speedRate: Number(projVoiceSpeed) || 1.0,
+      durationFactor: Number((1 / (Number(projVoiceSpeed) || 1.0)).toFixed(2)),
+      maxDurationFactor: Number(projVoiceMaxDf) || 1.05,
+      targetCharsPerSec: Number(projVoiceCps) || 3.95,
+      note: projVoiceNote.trim(),
+    };
+  }
+
+  async function handleSavePlaybook(overrideRecipe) {
     try {
+      const nextRecipe =
+        typeof overrideRecipe === "string" ? overrideRecipe : projRecipe;
       const updated = await api(
         `/api/projects/${encodeURIComponent(projectDetail.id)}`,
         "PATCH",
         {
           description: projDesc,
-          styleRecipe: projRecipe,
+          styleRecipe: nextRecipe,
+          voiceConfig: buildProjectVoicePayload(),
           templateEpisodeId: projTemplateId || null,
         },
       );
       setProjectDetail(updated);
-      message.success("系列 Playbook 已保存");
+      if (typeof overrideRecipe === "string") setProjRecipe(nextRecipe);
+      message.success("系列 Playbook 与语速配置已保存");
     } catch (e) {
       message.error(e.message);
     }
+  }
+
+  async function handleSyncVoiceIntoPlaybook() {
+    const globalVc = persona?.publishConfig?.voiceConfig || {};
+    const effSpeed = projVoiceInherit
+      ? Number(globalVc.speedRate || 1.0)
+      : Number(projVoiceSpeed || 1.0);
+    const effCps = projVoiceInherit
+      ? Number(globalVc.targetCharsPerSec || 3.95)
+      : Number(projVoiceCps || 3.95);
+    const effMaxDf = projVoiceInherit
+      ? Number(globalVc.maxDurationFactor || 1.05)
+      : Number(projVoiceMaxDf || 1.05);
+    const effNote = projVoiceInherit
+      ? globalVc.note || "沿用人设全局语速基准，严禁拉慢语速。"
+      : projVoiceNote || "按本系列自定义语速参数执行。";
+    const section = [
+      "## 配音与语速规范",
+      `- 模式：${projVoiceInherit ? "继承人设全局默认（与 Brand Kit 原声参考同步）" : "本系列自定义语速覆盖"}`,
+      `- 目标倍速与语速：**${effSpeed.toFixed(2)}x** · 约 **${effCps} 字/秒**（约 ${Math.round(effCps * 60)} 字/分）`,
+      `- IndexTTS-2.5 参数约束：\`duration_factor\` 基准 \`${(1 / effSpeed).toFixed(2)}\`，上限 **≤ ${effMaxDf}**（禁止使用 1.3 等过大值拉慢语速）`,
+      `- 标杆与备注：${globalVc.benchmark || "金刚经 EP04（3.95 字/秒）"}；${effNote}`,
+    ].join("\n");
+    const regex = /## 配音与语速规范[\s\S]*?(?=\n## |\s*$)/;
+    const nextRecipe = regex.test(projRecipe)
+      ? projRecipe.replace(regex, section)
+      : `${projRecipe.trimEnd()}\n\n${section}\n`.trimStart();
+    await handleSavePlaybook(nextRecipe);
   }
 
   async function handleToggleTemplateEpisode(epId) {
@@ -393,11 +451,138 @@ export function ProjectsPage({
 
       {mode === "playbook" ? (
         <div className="flex-1 overflow-y-auto px-7 py-6">
-          <div className="max-w-4xl">
+          <div className="max-w-4xl space-y-4">
+            <Card
+              size="small"
+              title="系列配音语速配置（通过 MCP 自动下发）"
+              extra={
+                <Space size={8}>
+                  <Button size="small" onClick={handleSyncVoiceIntoPlaybook}>
+                    同步写入 Playbook
+                  </Button>
+                  <Button
+                    size="small"
+                    type="primary"
+                    onClick={() => handleSavePlaybook()}
+                  >
+                    保存配置
+                  </Button>
+                </Space>
+              }
+            >
+              {(() => {
+                const g = persona?.publishConfig?.voiceConfig || {};
+                const effSpeed = projVoiceInherit
+                  ? Number(g.speedRate || 1.0)
+                  : Number(projVoiceSpeed || 1.0);
+                const effCps = projVoiceInherit
+                  ? Number(g.targetCharsPerSec || 3.95)
+                  : Number(projVoiceCps || 3.95);
+                const effMaxDf = projVoiceInherit
+                  ? Number(g.maxDurationFactor || 1.05)
+                  : Number(projVoiceMaxDf || 1.05);
+                return (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <Segmented
+                        size="small"
+                        value={projVoiceInherit ? "inherit" : "custom"}
+                        onChange={(v) => setProjVoiceInherit(v === "inherit")}
+                        options={[
+                          { label: "继承人设全局默认", value: "inherit" },
+                          { label: "本系列自定义语速", value: "custom" },
+                        ]}
+                      />
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                        <Tag color="blue" className="!m-0">
+                          当前生效：{effSpeed.toFixed(2)}x · {effCps} 字/秒
+                        </Tag>
+                        <Tag color="default" className="!m-0">
+                          duration_factor ≤ {effMaxDf}
+                        </Tag>
+                      </div>
+                    </div>
+
+                    {projVoiceInherit ? (
+                      <div className="rounded-lg border border-neutral-100 bg-neutral-50 px-3.5 py-2.5 text-xs text-neutral-600">
+                        <div>
+                          沿用人设全局基准：<strong>{g.benchmark || "金刚经 EP04（实测 3.95 字/秒 · 237 字/分）"}</strong>。
+                        </div>
+                        <div className="mt-1 text-neutral-400">
+                          如需调整全局基准或试听原声变速效果，请前往「人设与灵魂 → Brand Kit 资产 → 钱陈主讲音色参考」。
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+                        <div>
+                          <label className="mb-1 block text-xs text-neutral-500">
+                            目标倍速
+                          </label>
+                          <InputNumber
+                            size="small"
+                            min={0.8}
+                            max={1.4}
+                            step={0.05}
+                            value={projVoiceSpeed}
+                            onChange={(v) => {
+                              const val = Number(v) || 1.0;
+                              setProjVoiceSpeed(val);
+                              setProjVoiceCps(Number((3.95 * val).toFixed(2)));
+                            }}
+                            addonAfter="x"
+                            className="w-full"
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-xs text-neutral-500">
+                            目标语速 (字/秒)
+                          </label>
+                          <InputNumber
+                            size="small"
+                            min={2.5}
+                            max={6.0}
+                            step={0.05}
+                            value={projVoiceCps}
+                            onChange={(v) => setProjVoiceCps(Number(v) || 3.95)}
+                            className="w-full"
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-xs text-neutral-500">
+                            duration_factor 上限
+                          </label>
+                          <InputNumber
+                            size="small"
+                            min={0.8}
+                            max={1.2}
+                            step={0.05}
+                            value={projVoiceMaxDf}
+                            onChange={(v) => setProjVoiceMaxDf(Number(v) || 1.05)}
+                            className="w-full"
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-xs text-neutral-500">
+                            本系列节奏备注
+                          </label>
+                          <Input
+                            size="small"
+                            value={projVoiceNote}
+                            onChange={(e) => setProjVoiceNote(e.target.value)}
+                            placeholder="可选备注"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+            </Card>
+
             <Card
               title="系列 Playbook（全系列共用制作规矩）"
               extra={
-                <Button type="primary" onClick={handleSavePlaybook}>
+                <Button type="primary" onClick={() => handleSavePlaybook()}>
                   保存 Playbook
                 </Button>
               }
@@ -876,6 +1061,10 @@ export function ProjectsPage({
         onClose={() => setPlayingVideo(null)}
         onSelectVersion={setPlayingVideo}
         onActivate={handleActivateVideo}
+        onReloadEpisode={async () => {
+          await loadEpisode(episodeDetail.id);
+          await onReloadAll?.();
+        }}
       />
 
       {/* Upload Video Version Modal */}

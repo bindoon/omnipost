@@ -1,37 +1,111 @@
-import React from "react";
-import { App as AntdApp, Button, Card, Empty, Tag } from "antd";
-import { ReloadOutlined, SyncOutlined } from "@ant-design/icons";
+import React, { useState } from "react";
+import { App as AntdApp, Button, Card, Empty, Space, Tag } from "antd";
 import {
-  JOB_STATE_META,
-  PLATFORM_LABELS,
-  api,
-  isJobActive,
-  openJobPlatform,
-  retryable,
-  shownMessage,
-} from "../api.js";
+  CheckCircleOutlined,
+  CheckOutlined,
+  ExportOutlined,
+  ReloadOutlined,
+} from "@ant-design/icons";
+import { PLATFORM_LIST, api } from "../api.js";
+import { PlatformLogo } from "../components/PlatformBadges.jsx";
+
+const PLATFORM_NAMES = Object.fromEntries(
+  PLATFORM_LIST.map((p) => [p.id, p.label]),
+);
+
+const STATE_LABELS = {
+  ready: { label: "待填充", color: "gold" },
+  queued: { label: "等待推送", color: "processing" },
+  opening: { label: "打开中", color: "processing" },
+  uploading: { label: "上传中", color: "processing" },
+  filling: { label: "填写中", color: "processing" },
+  saving: { label: "保存中", color: "processing" },
+  submitting: { label: "提交定时中", color: "processing" },
+  draft_ready: { label: "草稿已存", color: "cyan" },
+  schedule_ready: { label: "定时已写入", color: "blue" },
+  scheduled: { label: "定时已提交", color: "green" },
+  schedule_unconfirmed: { label: "待核对定时", color: "orange" },
+  needs_attention: { label: "待处理", color: "orange" },
+  failed: { label: "未完成", color: "red" },
+  published: { label: "已发布", color: "green" },
+};
 
 export function PublishQueuePage({ jobs = [], health, onReloadAll }) {
   const { message } = AntdApp.useApp();
+  const [checkingAll, setCheckingAll] = useState(false);
+  const [checkingJobId, setCheckingJobId] = useState(null);
 
-  async function handleOpen(job, platform, result) {
+  async function handleRefreshAndCheck() {
+    setCheckingAll(true);
     try {
-      const out = await openJobPlatform({
-        jobId: job.id,
-        platform,
-        result,
-        health,
-        kind: job.kind || "video",
-      });
-      if (out.via === "extension") {
-        message.success(
-          `已通知 Chrome 扩展打开${PLATFORM_LABELS[platform] || platform}页面`,
-        );
+      if (health?.connected && jobs.length > 0) {
+        try {
+          const res = await api("/jobs/check-published", "POST", {});
+          await onReloadAll?.();
+          const checkedPlats = (res.checked || []).length;
+          if (res.matchedCount > 0) {
+            message.success(
+              `已自动核对 ${checkedPlats} 个平台，确认 ${res.matchedCount} 条已发布`,
+            );
+          } else {
+            message.success(
+              checkedPlats > 0
+                ? `已核对 ${checkedPlats} 个平台并刷新最新状态`
+                : "已刷新最新状态",
+            );
+          }
+          return;
+        } catch (err) {
+          await onReloadAll?.();
+          message.warning(`状态已刷新（自动核对跳过：${err.message}）`);
+          return;
+        }
+      }
+      await onReloadAll?.();
+      message.success("已刷新最新状态");
+    } catch (e) {
+      message.error(e.message);
+    } finally {
+      setCheckingAll(false);
+    }
+  }
+
+  async function handleCheckSingle(jobId) {
+    setCheckingJobId(jobId);
+    try {
+      const res = await api(
+        `/jobs/${encodeURIComponent(jobId)}/check-published`,
+        "POST",
+        {},
+      );
+      await onReloadAll?.();
+      if (res.matchedCount > 0) {
+        message.success(`核对完成：已确认发布（匹配 ${res.matchedCount} 项）`);
       } else {
+        const reasons = (res.checked || [])
+          .map((c) => c.reason || c.error)
+          .filter(Boolean);
         message.info(
-          `已在新标签页打开${PLATFORM_LABELS[platform] || platform}，可在页面右上角点击 Omnipost 扩展一键填充`,
+          reasons.length
+            ? `核对完成：暂未匹配到发布记录（${reasons.join("；")}）`
+            : "核对完成：暂未在平台作品列表匹配到该视频",
         );
       }
+    } catch (e) {
+      message.error(e.message);
+    } finally {
+      setCheckingJobId(null);
+    }
+  }
+
+  async function handleOpen(jobId, platform) {
+    try {
+      await api(
+        `/jobs/${encodeURIComponent(jobId)}/open/${encodeURIComponent(platform)}`,
+        "POST",
+        {},
+      );
+      message.success("已通知 Chrome 扩展打开平台页面");
     } catch (e) {
       message.error(e.message);
     }
@@ -45,40 +119,26 @@ export function PublishQueuePage({ jobs = [], health, onReloadAll }) {
         {},
       );
       await onReloadAll?.();
-      message.success(
-        `已重新派发${PLATFORM_LABELS[platform] || platform}任务`,
-      );
+      message.success("已重新派发该平台");
     } catch (e) {
       message.error(e.message);
     }
   }
 
-  const runningCount = jobs.filter(isJobActive).length;
-
   return (
     <div className="h-full overflow-y-auto bg-white px-7 py-6">
       <div className="max-w-4xl">
         <Card
-          title={
-            <span className="inline-flex items-center gap-2">
-              <span>{`发布与定时队列 (${jobs.length})`}</span>
-              {runningCount > 0 ? (
-                <Tag color="processing" icon={<SyncOutlined spin />}>
-                  {runningCount} 条执行中
-                </Tag>
-              ) : null}
-            </span>
-          }
+          title={`发布与定时队列 (${jobs.length})`}
           extra={
             <Button
               size="small"
-              icon={<ReloadOutlined />}
-              onClick={async () => {
-                await onReloadAll?.();
-                message.success("已刷新最新状态");
-              }}
+              type={health?.connected ? "primary" : "default"}
+              icon={<ReloadOutlined spin={checkingAll} />}
+              loading={checkingAll}
+              onClick={handleRefreshAndCheck}
             >
-              刷新状态
+              {health?.connected ? "刷新并核对已发布" : "刷新状态"}
             </Button>
           }
         >
@@ -95,8 +155,8 @@ export function PublishQueuePage({ jobs = [], health, onReloadAll }) {
                   className="flex items-start justify-between gap-4 py-3.5 first:pt-0 last:pb-0"
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="text-sm font-medium text-neutral-900">
-                      {j.title || j.id}{" "}
+                    <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-neutral-900">
+                      <span>{j.title || j.id}</span>
                       <span className="text-xs font-normal text-neutral-400">
                         ({j.kind}
                         {j.schedule?.at
@@ -107,48 +167,49 @@ export function PublishQueuePage({ jobs = [], health, onReloadAll }) {
                     </div>
                     <div className="mt-2 space-y-1.5">
                       {Object.entries(j.results || {}).map(([plat, r]) => {
-                        const meta = JOB_STATE_META[r.state] || {
-                          label: r.state,
+                        const isPublished = Boolean(j.published?.[plat]);
+                        const check = j.checks?.[plat];
+                        const effectiveState = isPublished ? "published" : r.state;
+                        const cfg = STATE_LABELS[effectiveState] || {
+                          label: effectiveState,
                           color: "default",
-                          active: false,
                         };
-                        const platLabel = PLATFORM_LABELS[plat] || plat;
-                        const canOpen = [
-                          "ready",
-                          "draft_ready",
-                          "schedule_ready",
-                          "needs_attention",
-                          "failed",
-                        ].includes(r.state);
-                        const openLabel =
-                          r.state === "draft_ready"
-                            ? "打开草稿"
-                            : r.state === "schedule_ready"
-                              ? "打开定时编辑页"
-                              : "打开发布页";
                         return (
                           <div
                             key={plat}
                             className="flex flex-wrap items-center gap-2"
                           >
+                            <span className="inline-flex w-20 shrink-0 items-center gap-1.5 text-xs font-medium text-neutral-800">
+                              <PlatformLogo platform={plat} size={16} />
+                              <span>{PLATFORM_NAMES[plat] || plat}</span>
+                            </span>
                             <Tag
                               className="!m-0"
-                              color={meta.color}
-                              icon={
-                                meta.active ? <SyncOutlined spin /> : undefined
-                              }
+                              color={cfg.color}
+                              icon={isPublished ? <CheckOutlined /> : null}
                             >
-                              {platLabel}: {meta.label}
+                              {cfg.label}
+                              {isPublished && Number.isFinite(check?.likes)
+                                ? ` · ${check.likes}赞`
+                                : ""}
                             </Tag>
-                            {canOpen ? (
+                            {!isPublished &&
+                            [
+                              "ready",
+                              "draft_ready",
+                              "schedule_ready",
+                              "needs_attention",
+                            ].includes(r.state) ? (
                               <Button
                                 size="small"
-                                onClick={() => handleOpen(j, plat, r)}
+                                icon={<ExportOutlined />}
+                                onClick={() => handleOpen(j.id, plat)}
                               >
-                                {openLabel}
+                                打开发布页
                               </Button>
                             ) : null}
-                            {retryable(r) ? (
+                            {!isPublished &&
+                            ["failed", "needs_attention"].includes(r.state) ? (
                               <Button
                                 size="small"
                                 onClick={() => handleRetry(j.id, plat)}
@@ -156,9 +217,24 @@ export function PublishQueuePage({ jobs = [], health, onReloadAll }) {
                                 重试
                               </Button>
                             ) : null}
-                            {r.message ? (
+                            {isPublished && check?.href ? (
+                              <Button
+                                size="small"
+                                type="link"
+                                href={check.href}
+                                target="_blank"
+                                className="!px-1 !text-xs"
+                              >
+                                查看作品
+                              </Button>
+                            ) : null}
+                            {!isPublished && r.message ? (
                               <span className="text-xs text-neutral-500">
-                                {shownMessage(r.message)}
+                                {r.message}
+                              </span>
+                            ) : !isPublished && check?.reason ? (
+                              <span className="text-xs text-neutral-400">
+                                核对：{check.reason}
                               </span>
                             ) : null}
                           </div>
@@ -166,9 +242,21 @@ export function PublishQueuePage({ jobs = [], health, onReloadAll }) {
                       })}
                     </div>
                   </div>
-                  <span className="shrink-0 text-xs text-neutral-400">
-                    {String(j.createdAt || "").slice(0, 16).replace("T", " ")}
-                  </span>
+                  <Space direction="vertical" align="end" size={6} className="shrink-0">
+                    <span className="text-xs text-neutral-400">
+                      {String(j.createdAt || "").slice(0, 16).replace("T", " ")}
+                    </span>
+                    {health?.connected ? (
+                      <Button
+                        size="small"
+                        icon={<CheckCircleOutlined />}
+                        loading={checkingJobId === j.id}
+                        onClick={() => handleCheckSingle(j.id)}
+                      >
+                        核对已发
+                      </Button>
+                    ) : null}
+                  </Space>
                 </div>
               ))}
             </div>

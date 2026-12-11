@@ -116,6 +116,51 @@ export function createStorageProvider(options = {}) {
     return cached;
   }
 
+  async function downloadToPath(storageDriver, storageKey, targetPath, opts = {}) {
+    const expectedSize = Number(opts.byteSize || 0);
+    if (storageDriver !== "oss") {
+      const st = await fs.stat(storageKey).catch(() => null);
+      return {
+        status: st?.isFile() ? "local" : "missing",
+        localPath: storageKey,
+        byteSize: st?.size || 0,
+      };
+    }
+    const existing = await fs.stat(targetPath).catch(() => null);
+    if (
+      existing?.isFile() &&
+      existing.size > 0 &&
+      (!expectedSize || existing.size === expectedSize)
+    ) {
+      return {
+        status: "cached",
+        localPath: targetPath,
+        byteSize: existing.size,
+      };
+    }
+    if (!client) throw new Error("阿里云 OSS 未配置，无法拉取云端文件");
+    await fs.mkdir(path.dirname(targetPath), { recursive: true });
+    const url = getSignedUrl(storageKey, 600);
+    const res = await fetch(url);
+    if (!res.ok || !res.body) {
+      throw new Error(`从 OSS 下载文件失败 (${res.status}): ${storageKey}`);
+    }
+    const tmp = `${targetPath}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    try {
+      await pipeline(Readable.fromWeb(res.body), createWriteStream(tmp));
+      await fs.rename(tmp, targetPath);
+    } catch (err) {
+      await fs.rm(tmp, { force: true }).catch(() => {});
+      throw err;
+    }
+    const st = await fs.stat(targetPath);
+    return {
+      status: "downloaded",
+      localPath: targetPath,
+      byteSize: st.size,
+    };
+  }
+
   return {
     isOssEnabled: () => enabled,
     bucket,
@@ -128,5 +173,6 @@ export function createStorageProvider(options = {}) {
     uploadBuffer,
     getSignedUrl,
     ensureLocalFile,
+    downloadToPath,
   };
 }

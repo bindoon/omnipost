@@ -54,13 +54,92 @@ const PROJECT_STATUSES = new Set(["active", "archived"]);
 const DOC_CATEGORIES = new Set(["guide", "reference", "checklist", "other"]);
 const STORYBOARD_STAGES = new Set(["rough", "timed"]);
 
+export const DEFAULT_VOICE_CONFIG = {
+  ttsEngine: "IndexTTS-2.5",
+  referenceAssetId: "",
+  speedRate: 1.0,
+  durationFactor: 1.0,
+  maxDurationFactor: 1.05,
+  targetCharsPerSec: 3.95,
+  minCharsPerSec: 3.7,
+  maxCharsPerSec: 4.3,
+  benchmark: "金刚经 EP04（实测 3.95 字/秒 · 237 字/分，duration_factor=1.0）",
+  note: "以原声自然语速（1.0x）和 EP04 节奏为全局基准；严禁在 index-voice-controls.json 中使用超过 1.05 的 duration_factor 拉慢语速。",
+};
+
 const DEFAULT_PUBLISH_CONFIG = {
   defaultPlatforms: ["xiaohongshu", "douyin"],
   defaultMode: "draft",
   defaultAiGenerated: false,
   defaultSubmitScheduled: false,
   channels: {},
+  voiceConfig: DEFAULT_VOICE_CONFIG,
 };
+
+function normalizeVoiceConfig(raw = {}, fallback = DEFAULT_VOICE_CONFIG) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const num = (v, fb) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : fb);
+  return {
+    ttsEngine: String(src.ttsEngine || fallback.ttsEngine || "IndexTTS-2.5"),
+    referenceAssetId: String(src.referenceAssetId ?? fallback.referenceAssetId ?? ""),
+    speedRate: num(src.speedRate, fallback.speedRate),
+    durationFactor: num(src.durationFactor, fallback.durationFactor),
+    maxDurationFactor: num(src.maxDurationFactor, fallback.maxDurationFactor),
+    targetCharsPerSec: num(src.targetCharsPerSec, fallback.targetCharsPerSec),
+    minCharsPerSec: num(src.minCharsPerSec, fallback.minCharsPerSec),
+    maxCharsPerSec: num(src.maxCharsPerSec, fallback.maxCharsPerSec),
+    benchmark: String(src.benchmark ?? fallback.benchmark ?? ""),
+    note: String(src.note ?? fallback.note ?? ""),
+  };
+}
+
+function normalizeProjectVoiceConfig(raw = {}) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const inheritGlobal = src.inheritGlobal !== false;
+  return {
+    inheritGlobal,
+    ...(src.ttsEngine ? { ttsEngine: String(src.ttsEngine) } : {}),
+    ...(Number.isFinite(Number(src.speedRate)) ? { speedRate: Number(src.speedRate) } : {}),
+    ...(Number.isFinite(Number(src.durationFactor)) ? { durationFactor: Number(src.durationFactor) } : {}),
+    ...(Number.isFinite(Number(src.maxDurationFactor)) ? { maxDurationFactor: Number(src.maxDurationFactor) } : {}),
+    ...(Number.isFinite(Number(src.targetCharsPerSec)) ? { targetCharsPerSec: Number(src.targetCharsPerSec) } : {}),
+    ...(Number.isFinite(Number(src.minCharsPerSec)) ? { minCharsPerSec: Number(src.minCharsPerSec) } : {}),
+    ...(Number.isFinite(Number(src.maxCharsPerSec)) ? { maxCharsPerSec: Number(src.maxCharsPerSec) } : {}),
+    ...(src.benchmark !== undefined ? { benchmark: String(src.benchmark) } : {}),
+    ...(src.note !== undefined ? { note: String(src.note) } : {}),
+  };
+}
+
+function resolveEffectiveVoiceConfig(persona, project) {
+  const globalCfg = normalizeVoiceConfig(persona?.publishConfig?.voiceConfig, DEFAULT_VOICE_CONFIG);
+  const projRaw = project?.voiceConfig || {};
+  const inheritGlobal = projRaw.inheritGlobal !== false;
+  const effective = inheritGlobal
+    ? globalCfg
+    : normalizeVoiceConfig(projRaw, globalCfg);
+  const allAssets = [...(persona?.assets || []), ...(project?.assets || [])];
+  const refAsset =
+    (effective.referenceAssetId && allAssets.find((a) => a.id === effective.referenceAssetId)) ||
+    (persona?.assets || []).find((a) => a.kind === "voice") ||
+    (project?.assets || []).find((a) => a.kind === "voice") ||
+    null;
+  return {
+    source: inheritGlobal ? "persona" : "project",
+    inheritGlobal,
+    ...effective,
+    referenceAssetId: refAsset?.id || effective.referenceAssetId || "",
+    referenceAsset: refAsset
+      ? {
+          id: refAsset.id,
+          name: refAsset.name,
+          kind: refAsset.kind,
+          storageDriver: refAsset.storageDriver,
+          storageKey: refAsset.storageKey,
+          mimeType: refAsset.mimeType,
+        }
+      : null,
+  };
+}
 
 function nowIso() {
   return new Date().toISOString();
@@ -128,6 +207,7 @@ function mapPersona(row) {
       ...DEFAULT_PUBLISH_CONFIG,
       ...parsed,
       channels: { ...(parsed?.channels || {}) },
+      voiceConfig: normalizeVoiceConfig(parsed?.voiceConfig, DEFAULT_VOICE_CONFIG),
     },
     isDefault: Boolean(row.is_default),
     createdAt: row.created_at,
@@ -161,6 +241,7 @@ function mapProject(row) {
     title: row.title,
     description: row.description,
     styleRecipe: row.style_recipe,
+    voiceConfig: normalizeProjectVoiceConfig(toJsonObj(row.voice_config, {})),
     templateEpisodeId: row.template_episode_id || null,
     status: row.status,
     sortOrder: Number(row.sort_order || 0),
@@ -324,6 +405,7 @@ export async function createPgStudioStore(connectionString, options = {}) {
       title TEXT NOT NULL,
       description TEXT NOT NULL DEFAULT '',
       style_recipe TEXT NOT NULL DEFAULT '',
+      voice_config JSONB NOT NULL DEFAULT '{}'::jsonb,
       template_episode_id TEXT,
       status TEXT NOT NULL DEFAULT 'active',
       sort_order INTEGER NOT NULL DEFAULT 0,
@@ -331,6 +413,7 @@ export async function createPgStudioStore(connectionString, options = {}) {
       updated_at TEXT NOT NULL,
       UNIQUE (persona_id, slug)
     );
+    ALTER TABLE projects ADD COLUMN IF NOT EXISTS voice_config JSONB NOT NULL DEFAULT '{}'::jsonb;
 
     CREATE TABLE IF NOT EXISTS episodes (
       id TEXT PRIMARY KEY,
@@ -975,6 +1058,10 @@ export async function createPgStudioStore(connectionString, options = {}) {
         input.styleRecipe !== undefined
           ? String(input.styleRecipe)
           : existing.style_recipe;
+      const voiceConfig =
+        input.voiceConfig !== undefined
+          ? JSON.stringify(normalizeProjectVoiceConfig(input.voiceConfig))
+          : JSON.stringify(toJsonObj(existing.voice_config, {}));
       const templateEpisodeId =
         input.templateEpisodeId !== undefined
           ? input.templateEpisodeId || null
@@ -985,13 +1072,14 @@ export async function createPgStudioStore(connectionString, options = {}) {
           : existing.status;
       await pool.query(
         `UPDATE projects
-         SET slug = $1, title = $2, description = $3, style_recipe = $4, template_episode_id = $5, status = $6, updated_at = $7
-         WHERE user_id = $8 AND id = $9`,
+         SET slug = $1, title = $2, description = $3, style_recipe = $4, voice_config = $5::jsonb, template_episode_id = $6, status = $7, updated_at = $8
+         WHERE user_id = $9 AND id = $10`,
         [
           slug,
           title,
           description,
           styleRecipe,
+          voiceConfig,
           templateEpisodeId,
           status,
           tsNow,
@@ -1008,8 +1096,8 @@ export async function createPgStudioStore(connectionString, options = {}) {
     const status = PROJECT_STATUSES.has(input.status) ? input.status : "active";
     await pool.query(
       `INSERT INTO projects
-       (id, user_id, persona_id, slug, title, description, style_recipe, template_episode_id, status, sort_order, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+       (id, user_id, persona_id, slug, title, description, style_recipe, voice_config, template_episode_id, status, sort_order, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12, $13)`,
       [
         id,
         userId,
@@ -1018,6 +1106,7 @@ export async function createPgStudioStore(connectionString, options = {}) {
         title,
         String(input.description || ""),
         String(input.styleRecipe || ""),
+        JSON.stringify(normalizeProjectVoiceConfig(input.voiceConfig || {})),
         input.templateEpisodeId || null,
         status,
         Number(input.sortOrder || 0),
@@ -1123,6 +1212,7 @@ export async function createPgStudioStore(connectionString, options = {}) {
   async function getProjectContext(userId, idOrSlug) {
     const project = await getProject(userId, idOrSlug);
     const persona = await getPersona(userId, project.personaId);
+    const voiceConfig = resolveEffectiveVoiceConfig(persona, project);
     let templateEpisode = null;
     if (project.templateEpisodeId) {
       templateEpisode = await getEpisode(userId, project.templateEpisodeId).catch(() => null);
@@ -1142,9 +1232,11 @@ export async function createPgStudioStore(connectionString, options = {}) {
         title: project.title,
         description: project.description,
         styleRecipe: project.styleRecipe,
+        voiceConfig: project.voiceConfig,
         templateEpisodeId: project.templateEpisodeId,
         status: project.status,
       },
+      voiceConfig,
       templateEpisode: templateEpisode
         ? {
             id: templateEpisode.id,
