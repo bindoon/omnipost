@@ -175,11 +175,19 @@ async function patch(id, platform, data) {
     });
   await queue;
 }
-async function waitTab(tabId, editorPlatform) {
+async function waitTab(tabId, editorPlatform, { existingTab = false } = {}) {
   const started = Date.now();
   while (Date.now() - started < 60000) {
     const tab = await chrome.tabs.get(tabId);
-    if (tab.status === "complete") {
+    const readyEnough =
+      tab.status === "complete" ||
+      (existingTab &&
+        !editorPlatform &&
+        tab.url &&
+        tab.url !== "about:blank" &&
+        !tab.pendingUrl &&
+        Date.now() - started >= 4000);
+    if (readyEnough) {
       if (!editorPlatform) return { tab };
       if (tab.url && tab.url !== "about:blank" && !tab.pendingUrl) {
         const page = pageRole(tab.url);
@@ -216,7 +224,9 @@ function withTimeout(promise, ms, label) {
 // 上传控件可能挂在别的 frame：优先找含 video accept 的 file input，
 // 其次找带表单特征（描述/短标题）的 frame，再退回表单 iframe。
 async function editorFrameId(tabId, platform) {
-  if (platform === "tiktok") return { frameId: 0 };
+  // wechat 编辑器内嵌同源子 iframe（如 mp.weixin.qq.com/s?...），若广播到
+  // allFrames 会被子 iframe 抢先返回「不是新文章编辑器」而阻断填充；必须只走主 frame。
+  if (platform === "tiktok" || platform === "wechat") return { frameId: 0 };
   // channels：runner 在主 frame 运行，经同源 contentDocument 访问
   // post-card / micro iframe 完成引导与填表（runner.channelsAllDocs）。
   if (platform !== "channels") return undefined;
@@ -241,18 +251,19 @@ async function platformEditorUrl(platform, kind, tabId) {
   );
   return editorUrl(platform, kind, context?.url);
 }
-async function runPlatform(task, platform, targetTab) {
+async function runPlatform(task, platform, targetTab, { skipAssert = false } = {}) {
   const config = PLATFORMS[platform];
   let tab;
   try {
-    if (targetTab) assertTarget(task, await chrome.tabs.get(targetTab.id));
+    if (targetTab && !skipAssert)
+      assertTarget(task, await chrome.tabs.get(targetTab.id));
     if (task.schedule) {
       const issue = scheduleWindowIssue(platform, task.schedule.at);
       if (issue) throw new Error(issue);
     }
     await patch(task.id, platform, {
       state: "opening",
-      message: "打开" + config.name,
+      message: (targetTab ? "正在连接" : "打开") + config.name,
     });
     const url =
       targetTab?.url || (await platformEditorUrl(platform, task.kind));
@@ -291,6 +302,7 @@ async function runPlatform(task, platform, targetTab) {
     const ready = await waitTab(
       tab.id,
       requiresEditorDocument ? platform : undefined,
+      { existingTab: Boolean(targetTab) },
     );
     tab = ready.tab;
     const target = await editorFrameId(tab.id, platform);
@@ -325,10 +337,17 @@ async function runPlatform(task, platform, targetTab) {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const sendOptions =
-          attempt === 2 && !ready.documentId && messageTarget.frameId !== undefined
+          attempt === 2 &&
+          platform !== "wechat" &&
+          !ready.documentId &&
+          messageTarget.frameId !== undefined
             ? {}
             : messageTarget;
-        response = await chrome.tabs.sendMessage(tab.id, payload, sendOptions);
+        response = await withTimeout(
+          chrome.tabs.sendMessage(tab.id, payload, sendOptions),
+          platform === "wechat" ? 120000 : 600000,
+          "填充" + config.name,
+        );
         break;
       } catch (sendError) {
         const noReceiver =
@@ -340,7 +359,7 @@ async function runPlatform(task, platform, targetTab) {
         await withTimeout(
           chrome.scripting.executeScript({
             target:
-              attempt === 1 && !ready.documentId
+              attempt === 1 && platform !== "wechat" && !ready.documentId
                 ? { tabId: tab.id, allFrames: true }
                 : injectTarget,
             files: ["content/runner.js"],
@@ -1064,7 +1083,11 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
         ensurePlatform(j, platform);
         await save(j);
         assertTarget(j, tab);
-        runPlatform(j, platform, tab).finally(() => {
+        await patch(j.id, platform, {
+          state: "opening",
+          message: "正在连接" + PLATFORMS[platform].name,
+        });
+        runPlatform(j, platform, tab, { skipAssert: true }).finally(() => {
           processing = false;
           announce();
         });

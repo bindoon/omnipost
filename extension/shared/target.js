@@ -81,7 +81,7 @@ export function pageRole(value) {
           url.searchParams.get("action") === "edit" &&
           url.searchParams.get("type") === "10" &&
           url.searchParams.get("isNew") === "1" &&
-          !url.searchParams.has("appmsgid")
+          !url.searchParams.get("appmsgid")
         : !PLATFORMS[platform].isExistingWork?.(url) &&
           (PLATFORMS[platform].editorPaths || []).some((re) =>
             re.test(url.pathname),

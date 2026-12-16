@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { parseHTML, DOMParser } from "linkedom";
 import { pageRole } from "../extension/shared/target.js";
+import { isAssist } from "../extension/shared/model.js";
 const {
   outputFiles: [runner],
 } = await build({
@@ -255,6 +256,144 @@ test("公众号图片上传凭据失效时不上传或创建草稿", async () =>
   assert.equal(response.result.state, "needs_attention");
   assert.match(response.result.message, /复制微信正文/);
   assert.equal(calls.length, 1);
+});
+
+test("公众号编码路径、占位提示、页内脚本凭据和代码块行号不影响文章填充", async () => {
+  const encodedHref =
+    "https://mp.weixin.qq.com/cgi-bin/appmsg?t=media%2Fappmsg_edit_v2&action=edit&isNew=1&type=10&token=1819990117&lang=zh_CN&timestamp=1797341087762";
+  assert.deepEqual(pageRole(encodedHref), {
+    role: "editor",
+    platform: "wechat",
+    url: encodedHref,
+  });
+  const { document, window } = parseHTML(
+    `<html><head><script>window.wx={commonData:{data:{user_name:"gh_inline",ticket:"tk_inline",time:"1797341087"}}};</script></head><body><textarea id="title"></textarea><textarea id="js_description"></textarea><div id="js_editor"><div class="ProseMirror" contenteditable="true"><p>从这里开始写正文</p></div></div></body></html>`,
+  );
+  window.HTMLElement.prototype.getBoundingClientRect = () => ({
+    width: 100,
+    height: 30,
+  });
+  window.HTMLElement.prototype.focus = () => {};
+  const editor = document.querySelector(".ProseMirror");
+  document.createRange = () => ({ selectNodeContents() {}, collapse() {} });
+  document.execCommand = () => false;
+  editor.addEventListener("paste", (event) => {
+    event.preventDefault();
+    editor.innerHTML =
+      event.clipboardData.getData("text/html") +
+      '<ul class="code-snippet__line-index"><li>1</li><li>2</li></ul>';
+  });
+  class Transfer {
+    constructor() {
+      this.values = new Map();
+    }
+    setData(k, v) {
+      this.values.set(k, v);
+    }
+    getData(k) {
+      return this.values.get(k) || "";
+    }
+  }
+  class ClipEvent extends window.Event {
+    constructor(type, options) {
+      super(type, options);
+      this.clipboardData = options.clipboardData;
+    }
+  }
+  const calls = [];
+  let listener;
+  const context = vm.createContext({
+    document,
+    location: {
+      origin: new URL(encodedHref).origin,
+      pathname: new URL(encodedHref).pathname,
+      href: encodedHref,
+    },
+    chrome: {
+      runtime: {
+        onMessage: { addListener: (fn) => (listener = fn) },
+        sendMessage: async (m) =>
+          m.type === "ASSET"
+            ? { ok: true, chunk: Buffer.from("img").toString("base64") }
+            : { ok: true },
+      },
+    },
+    fetch: async (url) => {
+      calls.push(url);
+      if (url.startsWith("/cgi-bin/filetransfer"))
+        return {
+          json: async () => ({
+            base_resp: { ret: 0 },
+            cdn_url: "https://mmbiz.qpic.cn/inline.jpg",
+          }),
+        };
+      throw new Error("Unexpected fetch: " + url);
+    },
+    DOMParser,
+    File,
+    FormData,
+    URLSearchParams,
+    URL,
+    console,
+    atob,
+    HTMLTextAreaElement: window.HTMLTextAreaElement,
+    HTMLInputElement: window.HTMLInputElement,
+    InputEvent: window.Event,
+    Event: window.Event,
+    ClipboardEvent: ClipEvent,
+    DataTransfer: Transfer,
+    getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
+    getComputedStyle: () => ({ display: "block", visibility: "visible" }),
+    setInterval,
+    clearInterval,
+    setTimeout: (fn) => setTimeout(fn, 0),
+    clearTimeout,
+    Date: class extends Date {
+      static current = Date.now();
+      static now() {
+        return (this.current += 400);
+      }
+    },
+  });
+  vm.runInContext(source, context);
+  const response = await new Promise((resolve) =>
+    listener(
+      {
+        type: "RUN_DRAFT",
+        task: {
+          id: "wechat-inline-creds",
+          kind: "article",
+          platform: "wechat",
+          title: "编码路径测试",
+          description: "摘要内容",
+          fillOnly: true,
+          assets: [
+            {
+              id: "fig1",
+              name: "fig1.jpg",
+              size: 3,
+              type: "image/jpeg",
+              role: "image",
+            },
+          ],
+          prepared: {
+            wechat:
+              '<p>这是一段正文内容用于测试完整粘贴。</p><p><img data-asset-id="fig1" src="publisher-asset:fig1"></p>',
+            media: [{ id: "fig1", alt: "图1" }],
+          },
+        },
+      },
+      {},
+      resolve,
+    ),
+  );
+  assert.equal(response.result.state, "needs_attention");
+  assert.match(response.result.message, /已填入公众号新文章/);
+  assert.equal(document.querySelector("#title").value, "编码路径测试");
+  assert.equal(document.querySelector("#js_description").value, "摘要内容");
+  assert.equal(calls.length, 1);
+  assert.match(calls[0], /ticket_id=gh_inline/);
+  assert.match(calls[0], /ticket=tk_inline/);
 });
 
 for (const withImage of [false, true])
@@ -2851,3 +2990,112 @@ for (const existing of [
     );
   });
 }
+
+test("平台模式：抖音与 TikTok 为直连自动存草稿，视频号保持辅助模式", () => {
+  assert.equal(isAssist("xiaohongshu"), false);
+  assert.equal(isAssist("douyin"), false);
+  assert.equal(isAssist("tiktok"), false);
+  assert.equal(isAssist("channels"), true);
+});
+
+test("抖音一键自动存草稿：点击暂存离开并确认弹窗，绝不点击发布", async () => {
+  const { document, run } = mountRunner(
+    "https://creator.douyin.com/creator-micro/content/upload",
+  );
+  document.body.innerHTML =
+    '<input type="file" accept="video/mp4"><input placeholder="填写作品标题"><div class="zone-container" contenteditable="true"></div><button id="save-draft">暂存离开</button><button id="publish">发布</button>';
+  let published = 0;
+  let savedClicks = 0;
+  let confirmed = 0;
+  document.querySelector("#publish").onclick = () => published++;
+  document.querySelector("#save-draft").onclick = () => {
+    savedClicks++;
+    const modal = document.createElement("div");
+    modal.setAttribute("role", "dialog");
+    modal.innerHTML =
+      '<p>确认将作品暂存至草稿箱？</p><button id="confirm-draft">确认暂存</button>';
+    modal.querySelector("#confirm-draft").onclick = () => {
+      confirmed++;
+      modal.remove();
+      const toast = document.createElement("div");
+      toast.textContent = "已保存至草稿";
+      document.body.append(toast);
+    };
+    document.body.append(modal);
+  };
+  const response = await run({
+    id: "douyin-auto-draft",
+    kind: "video",
+    platform: "douyin",
+    title: "金刚经第一讲",
+    description: "破幻见真",
+    aiGenerated: true,
+    assets: [
+      { id: "v", role: "video", name: "video.mp4", type: "video/mp4", size: 5 },
+    ],
+  });
+  assert.equal(response.result.state, "draft_ready", response.result.message);
+  assert.equal(response.result.persisted, true);
+  assert.match(response.result.evidence, /草稿保存成功/);
+  assert.equal(
+    response.result.draftUrl,
+    "https://creator.douyin.com/creator-micro/content/manage",
+  );
+  assert.equal(savedClicks, 1);
+  assert.equal(confirmed, 1);
+  assert.equal(published, 0);
+  assert.match(response.result.warnings[0], /AI 内容声明/);
+});
+
+test("TikTok Studio 一键自动存草稿：点击儲存草稿并确认弹窗，绝不点击發佈", async () => {
+  const { document, run } = mountRunner(tiktokUpload);
+  document.body.innerHTML = '<input type="file" accept="video/mp4">';
+  let published = 0;
+  let draftClicks = 0;
+  let confirmed = 0;
+  document.querySelector("input").onchange = () => {
+    document.body.innerHTML = `
+      <section><h2>說明</h2><div contenteditable="true"></div></section>
+      <button id="save-draft">儲存草稿</button>
+      <button id="post">發佈</button>`;
+    const caption = document.querySelector("[contenteditable]");
+    Object.defineProperty(caption, "innerText", {
+      get() {
+        return this.textContent;
+      },
+    });
+    document.querySelector("#post").onclick = () => published++;
+    document.querySelector("#save-draft").onclick = () => {
+      draftClicks++;
+      const modal = document.createElement("div");
+      modal.setAttribute("role", "dialog");
+      modal.innerHTML =
+        '<p>要儲存這支影片為草稿嗎？</p><button id="confirm-save">儲存</button>';
+      modal.querySelector("#confirm-save").onclick = () => {
+        confirmed++;
+        modal.remove();
+        const toast = document.createElement("div");
+        toast.textContent = "已儲存至草稿";
+        document.body.append(toast);
+      };
+      document.body.append(modal);
+    };
+  };
+  const { result } = await run({
+    id: "tt-auto-draft",
+    kind: "video",
+    platform: "tiktok",
+    title: "第一集",
+    description: "完整說明",
+    assets: [
+      { id: "v", role: "video", name: "owned.mp4", type: "video/mp4", size: 5 },
+    ],
+  });
+  assert.equal(result.state, "draft_ready", result.message);
+  assert.equal(result.persisted, true);
+  assert.match(result.evidence, /草稿已保存/);
+  assert.equal(result.draftUrl, "https://www.tiktok.com/tiktokstudio/content");
+  assert.equal(draftClicks, 1);
+  assert.equal(confirmed, 1);
+  assert.equal(published, 0);
+});

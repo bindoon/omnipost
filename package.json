@@ -43,6 +43,7 @@
     "db:up": "docker-compose up -d postgres",
     "db:down": "docker-compose down",
     "db:migrate": "node scripts/migrate-to-pg.mjs",
+    "db:sync-sqlite": "node scripts/sync-pg-to-sqlite.mjs",
     "oss:sync-assets": "node scripts/sync-assets-to-oss.mjs",
     "lexicon:sync": "node scripts/sync-lexicon.mjs",
     "build:web": "vite build --config web/vite.config.mjs",

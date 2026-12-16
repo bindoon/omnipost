@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { WebSocketServer, WebSocket } from "ws";
 import {
   validateTask,
@@ -32,8 +33,21 @@ import { createStudioStore, DEFAULT_USER_ID } from "./db.mjs";
 import { createPgStudioStore } from "./pg-store.mjs";
 import { handleStudioRoute, serveWebAsset } from "./studio-routes.mjs";
 import { createMcpHandler } from "./mcp.mjs";
+import {
+  COSYVOICE_MODELS,
+  applyPronunciationLexicon,
+  countSpokenChars,
+  createCosyVoiceClient,
+  encodeAudioFileToDataUri,
+  sanitizePrefix,
+} from "./cosyvoice.mjs";
 
 const CHUNK = 1024 ** 2;
+const DEFAULT_DATA_DIR = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  ".local",
+);
 const equal = (a, b) => {
   if (typeof a !== "string" || typeof b !== "string") return false;
   const left = Buffer.from(a),
@@ -47,13 +61,22 @@ function httpError(status, message) {
 
 export async function startBridge({
   port = 4318,
-  dataDir = path.resolve(".local"),
+  dataDir = DEFAULT_DATA_DIR,
   token,
   databaseUrl,
+  ttsClient,
 } = {}) {
   loadEnvFile();
   await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
-  const pgUrl = databaseUrl !== undefined ? databaseUrl : (dataDir === path.resolve(".local") ? process.env.DATABASE_URL : "");
+  const tts = ttsClient || createCosyVoiceClient();
+  const ttsDir = path.join(dataDir, "tts-output");
+  await fs.mkdir(ttsDir, { recursive: true });
+  const pgUrl =
+    databaseUrl !== undefined
+      ? databaseUrl
+      : path.resolve(dataDir) === DEFAULT_DATA_DIR
+        ? process.env.DATABASE_URL
+        : "";
   let studio;
   if (pgUrl) {
     try {
@@ -379,6 +402,9 @@ export async function startBridge({
         dbDriver: studio.driver || "sqlite",
         ossEnabled: Boolean(studio.storage?.isOssEnabled?.()),
         ossBucket: studio.storage?.bucket || "",
+        ttsConfigured: Boolean(tts.isConfigured()),
+        ttsModel: tts.getConfig().defaultModel,
+        ttsRegion: tts.getConfig().region,
         nativeVideoSchedule:
           Boolean(worker) &&
           workerCapabilities.includes(NATIVE_SCHEDULE_CAPABILITY),
@@ -405,6 +431,430 @@ export async function startBridge({
       if (!j) throw httpError(404, "Job not found");
       return view(j);
     },
+    getTtsAudioPath(filename) {
+      const clean = path.basename(String(filename || ""));
+      if (!clean || clean !== filename || clean.includes("..")) {
+        throw httpError(400, "无效的音频文件名");
+      }
+      return path.join(ttsDir, clean);
+    },
+    async getTtsStatus(userId, personaId) {
+      const cfg = tts.getConfig();
+      const persona = await Promise.resolve().then(() => studio.getPersona(userId, personaId)).catch(() => null);
+      const vc = persona?.publishConfig?.voiceConfig || {};
+      return {
+        configured: cfg.configured,
+        region: cfg.region,
+        defaultModel: cfg.defaultModel,
+        models: COSYVOICE_MODELS,
+        activeVoiceId: vc.cosyVoiceId || "",
+        activeModel: vc.cosyVoiceModel || cfg.defaultModel,
+        cachedVoices: Object.values(vc.cosyVoiceCache || {}),
+        ttsOutputDir: ttsDir,
+      };
+    },
+    async cloneTtsVoice(userId, opts = {}) {
+      const persona = await studio.getPersona(userId, opts.personaId);
+      const currentVc = persona.publishConfig?.voiceConfig || {};
+      const targetModel = String(
+        opts.targetModel || opts.model || currentVc.cosyVoiceModel || tts.getConfig().defaultModel,
+      ).trim();
+      let resolvedAudioPath = opts.audioPath ? String(opts.audioPath).trim() : "";
+      let resolvedAudioUrl = opts.audioUrl ? String(opts.audioUrl).trim() : "";
+      let resolvedAudioDataUri = opts.audioDataUri ? String(opts.audioDataUri).trim() : "";
+      let sourceName = opts.sourceName || "";
+      let resolvedAssetId = opts.assetId ? String(opts.assetId).trim() : "";
+
+      if (!resolvedAudioPath && !resolvedAudioUrl && !resolvedAudioDataUri && resolvedAssetId) {
+        const asset = await studio.getAssetById(userId, resolvedAssetId);
+        if (!asset) throw httpError(404, "参考音色资产不存在");
+        sourceName = sourceName || asset.name;
+        resolvedAudioPath =
+          asset.storageDriver === "oss" && studio.storage
+            ? await studio.storage.ensureLocalFile("oss", asset.storageKey, asset.name || "voice.wav")
+            : asset.storageKey;
+      }
+      if (!resolvedAudioPath && !resolvedAudioUrl && !resolvedAudioDataUri) {
+        throw httpError(400, "请提供参考音频（audioPath / assetId / audioUrl）");
+      }
+
+      let audioSha256 = "";
+      if (resolvedAudioPath) {
+        const enc = await encodeAudioFileToDataUri(resolvedAudioPath);
+        audioSha256 = enc.sha256;
+        resolvedAudioDataUri = enc.dataUri;
+        sourceName = sourceName || path.basename(resolvedAudioPath);
+      } else {
+        audioSha256 = crypto
+          .createHash("sha256")
+          .update(resolvedAudioDataUri || resolvedAudioUrl)
+          .digest("hex");
+        sourceName = sourceName || "remote-audio";
+      }
+
+      const cacheKey = `${audioSha256}:${targetModel}`;
+      const cache = { ...(currentVc.cosyVoiceCache || {}) };
+      const cachedEntry = !opts.forceNew ? cache[cacheKey] : null;
+
+      let voiceId;
+      let status = "OK";
+      let requestId = "";
+      let cached = false;
+      const prefix = sanitizePrefix(opts.prefix || sourceName || "omni");
+
+      if (cachedEntry?.voiceId) {
+        voiceId = cachedEntry.voiceId;
+        cached = true;
+      } else {
+        const created = await tts.createVoice({
+          audioDataUri: resolvedAudioDataUri || undefined,
+          audioUrl: resolvedAudioDataUri ? undefined : resolvedAudioUrl,
+          targetModel,
+          prefix,
+          languageHints: opts.languageHints,
+          maxPromptAudioLength: opts.maxPromptAudioLength,
+          enablePreprocess: opts.enablePreprocess,
+          enableVolumeNormalization: opts.enableVolumeNormalization,
+          waitReady: opts.waitReady !== false,
+        });
+        voiceId = created.voiceId;
+        status = created.status;
+        requestId = created.requestId;
+        cache[cacheKey] = {
+          voiceId,
+          model: targetModel,
+          prefix: created.prefix,
+          audioSha256,
+          sourceName,
+          assetId: resolvedAssetId || "",
+          createdAt: new Date().toISOString(),
+        };
+      }
+
+      const saveToPersona = opts.saveToPersona !== false;
+      const nextVoiceConfig = {
+        ...currentVc,
+        cosyVoiceCache: cache,
+        ...(saveToPersona
+          ? {
+              cosyVoiceId: voiceId,
+              cosyVoiceModel: targetModel,
+              ...(resolvedAssetId ? { referenceAssetId: resolvedAssetId } : {}),
+            }
+          : {}),
+      };
+      await studio.updatePersona(userId, persona.id, {
+        publishConfig: {
+          ...persona.publishConfig,
+          voiceConfig: nextVoiceConfig,
+        },
+      });
+
+      return {
+        ok: true,
+        voiceId,
+        model: targetModel,
+        status,
+        prefix,
+        cached,
+        savedToPersona: saveToPersona,
+        sourceName,
+        requestId,
+      };
+    },
+    async listTtsVoices(opts = {}) {
+      return await tts.listVoices(opts);
+    },
+    async deleteTtsVoice(userId, voiceId, opts = {}) {
+      const result = await tts.deleteVoice(voiceId);
+      const persona = await Promise.resolve().then(() => studio.getPersona(userId, opts.personaId)).catch(() => null);
+      if (persona) {
+        const vc = persona.publishConfig?.voiceConfig || {};
+        const nextCache = {};
+        for (const [k, v] of Object.entries(vc.cosyVoiceCache || {})) {
+          if (v?.voiceId !== voiceId) nextCache[k] = v;
+        }
+        const nextVc = {
+          ...vc,
+          cosyVoiceCache: nextCache,
+          ...(vc.cosyVoiceId === voiceId ? { cosyVoiceId: "" } : {}),
+        };
+        await studio.updatePersona(userId, persona.id, {
+          publishConfig: {
+            ...persona.publishConfig,
+            voiceConfig: nextVc,
+          },
+        });
+      }
+      return result;
+    },
+    async synthesizeTts(userId, opts = {}) {
+      const persona = await studio.getPersona(userId, opts.personaId);
+      let projectCtx = null;
+      if (opts.project) {
+        projectCtx = await studio.getProjectContext(userId, opts.project);
+      }
+      const effectiveVc = projectCtx?.voiceConfig || persona.publishConfig?.voiceConfig || {};
+      const model = String(
+        opts.model || effectiveVc.cosyVoiceModel || tts.getConfig().defaultModel,
+      ).trim();
+
+      // 1. Resolve voiceId (explicit -> clone from provided audio -> saved cosyVoiceId -> auto-clone persona reference voice)
+      let voiceId = String(opts.voiceId || "").trim();
+      let clonedNow = false;
+      let voiceSource = voiceId ? "explicit" : "";
+
+      if (!voiceId && (opts.audioPath || opts.assetId || opts.audioUrl || opts.audioDataUri)) {
+        const cloned = await service.cloneTtsVoice(userId, {
+          personaId: persona.id,
+          audioPath: opts.audioPath,
+          assetId: opts.assetId,
+          audioUrl: opts.audioUrl,
+          audioDataUri: opts.audioDataUri,
+          model,
+          prefix: opts.prefix,
+          languageHints: opts.languageHints,
+          enablePreprocess: opts.enablePreprocess,
+          saveToPersona: opts.saveToPersona === true,
+        });
+        voiceId = cloned.voiceId;
+        clonedNow = !cloned.cached;
+        voiceSource = cloned.cached ? "audio_cache" : "audio_cloned";
+      }
+      if (!voiceId && effectiveVc.cosyVoiceId) {
+        voiceId = effectiveVc.cosyVoiceId;
+        voiceSource = "persona_config";
+      }
+      if (!voiceId) {
+        const refAsset =
+          effectiveVc.referenceAsset ||
+          (persona.assets || []).find((a) => a.kind === "voice") ||
+          null;
+        if (refAsset?.id) {
+          const cloned = await service.cloneTtsVoice(userId, {
+            personaId: persona.id,
+            assetId: refAsset.id,
+            model,
+            saveToPersona: true,
+          });
+          voiceId = cloned.voiceId;
+          clonedNow = !cloned.cached;
+          voiceSource = cloned.cached ? "reference_asset_cache" : "reference_asset_cloned";
+        }
+      }
+      if (!voiceId) {
+        throw httpError(
+          400,
+          "未找到可用音色：请传入 voiceId、参考音频 audioPath/assetId，或在人设 Brand Kit 中上传参考音色",
+        );
+      }
+
+      // 2. Load pronunciation lexicon entries
+      const lexiconMode = opts.lexiconMode || "ssml";
+      let lexiconEntries = [];
+      if (lexiconMode !== "none") {
+        if (opts.project) {
+          const merged = await Promise.resolve().then(() => studio.getMergedLexicon(userId, opts.project)).catch(() => null);
+          lexiconEntries = merged?.entries || [];
+        } else {
+          lexiconEntries = await Promise.resolve()
+            .then(() => studio.listLexiconEntries(userId, "persona", persona.id))
+            .catch(() => []);
+        }
+      }
+
+      const format = ["wav", "mp3", "pcm"].includes(String(opts.format || "wav").toLowerCase())
+        ? String(opts.format || "wav").toLowerCase()
+        : "wav";
+      const sampleRate = Number(opts.sampleRate) || 24000;
+      const baseRate = Number(opts.rate ?? effectiveVc.speedRate ?? 1.0) || 1.0;
+      const basePitch = Number(opts.pitch ?? 1.0) || 1.0;
+      const baseVolume = Number(opts.volume ?? 50);
+      const targetCps = Number(effectiveVc.targetCharsPerSec) || 3.95;
+      const minCps = Number(effectiveVc.minCharsPerSec) || 3.7;
+      const maxCps = Number(effectiveVc.maxCharsPerSec) || 4.3;
+
+      const classifyRate = (cps) => {
+        if (cps === null || cps === undefined) return "unknown";
+        if (cps < minCps) return "too_slow";
+        if (cps > maxCps) return "too_fast";
+        return "ok";
+      };
+
+      // 3. Batch segments mode (drop-in for videos-cut per-segment WAV pipeline)
+      if (Array.isArray(opts.segments) && opts.segments.length > 0) {
+        const targetDir = opts.outputDir
+          ? path.resolve(opts.outputDir)
+          : path.join(ttsDir, `batch-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`);
+        await fs.mkdir(targetDir, { recursive: true });
+        const outSegments = [];
+        let totalDuration = 0;
+        let totalChars = 0;
+
+        for (let i = 0; i < opts.segments.length; i++) {
+          const seg = typeof opts.segments[i] === "string"
+            ? { text: opts.segments[i] }
+            : opts.segments[i] || {};
+          const rawText = String(seg.text || "").trim();
+          if (!rawText) continue;
+          const segId = String(seg.id || `seg-${String(i + 1).padStart(3, "0")}`).replace(
+            /[^\w.-]+/g,
+            "-",
+          );
+          const lex = applyPronunciationLexicon(rawText, lexiconEntries, {
+            mode: lexiconMode,
+          });
+          const res = await tts.synthesizeSpeech({
+            text: lex.text,
+            voiceId,
+            model,
+            format,
+            sampleRate,
+            rate: Number(seg.rate ?? baseRate) || baseRate,
+            pitch: Number(seg.pitch ?? basePitch) || basePitch,
+            volume: Number(seg.volume ?? baseVolume),
+            enableSsml: lex.usedSsml,
+          });
+          const outFile = seg.outputPath
+            ? path.resolve(seg.outputPath)
+            : path.join(targetDir, `${segId}.${format}`);
+          await fs.mkdir(path.dirname(outFile), { recursive: true });
+          await fs.writeFile(outFile, res.audioBuffer);
+
+          const charCount = countSpokenChars(rawText);
+          const dur = res.durationSeconds;
+          const cps = dur && dur > 0 ? Number((charCount / dur).toFixed(2)) : null;
+          if (dur) totalDuration += dur;
+          totalChars += charCount;
+          outSegments.push({
+            id: segId,
+            text: rawText,
+            filePath: outFile,
+            byteSize: res.byteSize,
+            durationSeconds: dur,
+            charCount,
+            charsPerSec: cps,
+            usedSsml: lex.usedSsml,
+            lexiconApplied: lex.applied,
+          });
+        }
+
+        const roundedTotal = Number(totalDuration.toFixed(3));
+        const avgCps = roundedTotal > 0 ? Number((totalChars / roundedTotal).toFixed(2)) : null;
+        const manifest = {
+          schema: "omnipost-tts-manifest-v1",
+          engine: "cosyvoice",
+          model,
+          voiceId,
+          format,
+          sampleRate,
+          rate: baseRate,
+          totalDurationSeconds: roundedTotal,
+          totalCharCount: totalChars,
+          avgCharsPerSec: avgCps,
+          speechRateBenchmark: {
+            target: targetCps,
+            min: minCps,
+            max: maxCps,
+            status: classifyRate(avgCps),
+          },
+          createdAt: new Date().toISOString(),
+          segments: outSegments,
+        };
+        const manifestPath = path.join(targetDir, "manifest.json");
+        await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+
+        return {
+          ok: true,
+          mode: "segments",
+          voiceId,
+          voiceSource,
+          model,
+          clonedNow,
+          outputDir: targetDir,
+          manifestPath,
+          ...manifest,
+        };
+      }
+
+      // 4. Single narration text mode (or resolve from episodeId)
+      let rawText = String(opts.text || "").trim();
+      let episodeMeta = null;
+      if (!rawText && opts.episodeId) {
+        const ep = await studio.getEpisode(userId, opts.episodeId);
+        const activeScript =
+          ep.scriptVersions.find((s) => s.id === ep.activeScriptVersionId) ||
+          ep.scriptVersions[0] ||
+          null;
+        if (!activeScript?.contentMarkdown?.trim()) {
+          throw httpError(400, "该分集尚无可用口播稿");
+        }
+        rawText = activeScript.contentMarkdown.trim();
+        episodeMeta = { id: ep.id, title: ep.title, scriptVersionNo: activeScript.versionNo };
+      }
+      if (!rawText) {
+        throw httpError(400, "请提供待合成的文本（text / segments / episodeId）");
+      }
+
+      const lex = applyPronunciationLexicon(rawText, lexiconEntries, {
+        mode: lexiconMode,
+      });
+      const synth = await tts.synthesizeSpeech({
+        text: lex.text,
+        voiceId,
+        model,
+        format,
+        sampleRate,
+        rate: baseRate,
+        pitch: basePitch,
+        volume: baseVolume,
+        enableSsml: lex.usedSsml,
+      });
+
+      let outPath;
+      let audioUrl = "";
+      if (opts.outputPath) {
+        outPath = path.resolve(opts.outputPath);
+        await fs.mkdir(path.dirname(outPath), { recursive: true });
+        await fs.writeFile(outPath, synth.audioBuffer);
+      } else {
+        const fileName = `tts-${Date.now()}-${crypto.randomBytes(3).toString("hex")}.${format}`;
+        outPath = path.join(ttsDir, fileName);
+        await fs.writeFile(outPath, synth.audioBuffer);
+        audioUrl = `/api/tts/audio/${encodeURIComponent(fileName)}`;
+      }
+
+      const charCount = countSpokenChars(rawText);
+      const dur = synth.durationSeconds;
+      const cps = dur && dur > 0 ? Number((charCount / dur).toFixed(2)) : null;
+
+      return {
+        ok: true,
+        mode: "single",
+        voiceId,
+        voiceSource,
+        model,
+        clonedNow,
+        format,
+        sampleRate,
+        rate: baseRate,
+        filePath: outPath,
+        ...(audioUrl ? { audioUrl } : {}),
+        byteSize: synth.byteSize,
+        durationSeconds: dur,
+        charCount,
+        charsPerSec: cps,
+        speechRateBenchmark: {
+          target: targetCps,
+          min: minCps,
+          max: maxCps,
+          status: classifyRate(cps),
+        },
+        usedSsml: lex.usedSsml,
+        lexiconApplied: lex.applied,
+        ...(episodeMeta ? { episode: episodeMeta } : {}),
+      };
+    },
     async getEpisodeWithJobs(userId, episodeId) {
       const episode = await studio.getEpisode(userId, episodeId);
       return {
@@ -413,6 +863,94 @@ export async function startBridge({
           const job = jobs.get(item.jobId);
           return { ...item, job: job ? summarizeJob(view(job)) : null };
         }),
+      };
+    },
+    async getArticleWithJobs(userId, articleId) {
+      const article = await studio.getArticle(userId, articleId);
+      return {
+        ...article,
+        publishes: (article.publishes || []).map((item) => {
+          const job = jobs.get(item.jobId);
+          return { ...item, job: job ? summarizeJob(view(job)) : null };
+        }),
+      };
+    },
+    async publishArticle(userId, articleId, opts = {}) {
+      const article = await studio.getArticle(userId, articleId);
+      const markdown = String(
+        opts.contentMarkdown !== undefined
+          ? opts.contentMarkdown
+          : article.contentMarkdown || "",
+      );
+      if (!markdown.trim()) throw httpError(400, "文章正文不能为空");
+      const title = String(opts.title || article.title || "").trim();
+      if (!title) throw httpError(400, "请填写文章标题");
+      const summary =
+        opts.summary !== undefined
+          ? String(opts.summary)
+          : String(article.summary || "");
+      const resolvedAssets = [];
+      for (const a of article.assets || []) {
+        const storageKey = String(a.storageKey || a.filePath || "").trim();
+        if (!storageKey) continue;
+        const localPath =
+          a.storageDriver === "oss" && studio.storage
+            ? await studio.storage.ensureLocalFile(
+                "oss",
+                storageKey,
+                a.name || "image.png",
+              )
+            : storageKey;
+        const st = await fs.stat(localPath).catch(() => null);
+        if (!st?.isFile()) {
+          throw httpError(400, "文章配图不存在或无法读取：" + (a.name || localPath));
+        }
+        resolvedAssets.push({
+          id: a.id || crypto.randomUUID(),
+          name: a.name || path.basename(localPath),
+          path: a.source || a.path || a.name || path.basename(localPath),
+          source: a.source || a.path || a.name || path.basename(localPath),
+          role: "image",
+          type: a.mimeType || a.type || "image/png",
+          size: st.size,
+          filePath: localPath,
+        });
+      }
+      const task = validateTask({
+        id: opts.id || crypto.randomUUID(),
+        kind: "article",
+        title,
+        markdown,
+        description: summary,
+        overrides: summary ? { wechat: { description: summary } } : {},
+        assets: resolvedAssets,
+        delivery: opts.stage ? "manual" : "auto",
+        aiGenerated: Boolean(opts.aiGenerated),
+        platforms: ["wechat"],
+        mode: "draft",
+        prepared: renderArticle(markdown, resolvedAssets, DOMParser),
+      });
+      const created = await service.createJob(task);
+      const jobValue = created.value;
+      const mode = opts.stage ? "stage" : "draft";
+      const link = await studio.linkArticlePublishJob(userId, {
+        articleId: article.id,
+        jobId: jobValue.id,
+        platform: "wechat",
+        mode,
+      });
+      if (article.status === "drafting") {
+        await studio.upsertArticle(userId, {
+          id: article.id,
+          status: "ready",
+        });
+      }
+      const updatedArticle = await service.getArticleWithJobs(userId, article.id);
+      return {
+        ok: true,
+        article: updatedArticle,
+        link,
+        job: summarizeJob(jobValue),
       };
     },
     async pullProjectAssets(userId, opts = {}) {
@@ -912,6 +1450,8 @@ export async function startBridge({
         req.method === "GET" &&
         (url.pathname === "/projects" ||
           url.pathname.startsWith("/projects/") ||
+          url.pathname === "/articles" ||
+          url.pathname.startsWith("/articles/") ||
           url.pathname === "/persona" ||
           url.pathname.startsWith("/persona/") ||
           url.pathname === "/queue")
@@ -1182,13 +1722,16 @@ export async function startBridge({
           }
           if (m.type === "result") {
             const j = jobs.get(m.id);
-            const canResumeFromReady =
+            const canResumeFromPanel =
               j &&
               j.platforms.includes(m.platform) &&
-              j.results[m.platform]?.state === "ready" &&
+              ["ready", "failed", "needs_attention"].includes(
+                j.results[m.platform]?.state,
+              ) &&
               (j.delivery === "manual" ||
-                PLATFORMS[m.platform]?.automation === "assist");
-            if (canResumeFromReady && m.result?.state === "opening") {
+                PLATFORMS[m.platform]?.automation === "assist" ||
+                m.platform === "wechat");
+            if (canResumeFromPanel && m.result?.state === "opening") {
               if (active && active !== j.id)
                 throw new Error("另一个桥接任务正在执行");
               active = j.id;
@@ -1197,7 +1740,7 @@ export async function startBridge({
               throw new Error("Unexpected task result");
             if (
               TERMINAL.has(j.results[m.platform].state) &&
-              !(canResumeFromReady && m.result?.state === "opening")
+              !(canResumeFromPanel && m.result?.state === "opening")
             )
               return;
             if (

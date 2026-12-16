@@ -466,3 +466,166 @@ test("视频号侧栏保留描述已写入，不展示话题高亮核对", async
   assert.doesNotMatch(note.textContent, /请确认视频号已高亮/);
   assert.doesNotMatch(note.textContent, /话题「/);
 });
+
+test("TikTok/抖音上传中断或取消后侧栏保留填入按钮，保存草稿后隐藏", async () => {
+  for (const platform of ["tiktok", "douyin"]) {
+    const { document } = parseHTML(
+      '<html><body><div id="app"></div></body></html>',
+    );
+    const job = {
+      id: `retry-${platform}`,
+      kind: "video",
+      title: "金刚经第六讲",
+      assets: [],
+      platforms: [platform],
+      results: {
+        [platform]: {
+          state: "needs_attention",
+          message: "当前上传页已有视频编辑内容，请在原页面继续核对",
+        },
+      },
+    };
+    let changed;
+    const sent = [];
+    const source = (
+      await fs.readFile(
+        new URL("../extension/panel.js", import.meta.url),
+        "utf8",
+      )
+    ).replace(/^import[\s\S]*?from\s+["'][^"']+["'];\s*/gm, "");
+    vm.runInNewContext(source, {
+      document,
+      location: { search: "?tabId=11" },
+      URLSearchParams,
+      URL,
+      console,
+      ...model,
+      chrome: {
+        runtime: {
+          sendMessage: async (m) => {
+            sent.push(m);
+            if (m.type === "STATE") return { ok: true, jobs: [job] };
+            if (m.type === "TARGET")
+              return {
+                ok: true,
+                target: { id: 11, platform, role: "editor" },
+              };
+            return { ok: true };
+          },
+        },
+        tabs: {
+          onUpdated: { addListener() {} },
+          onActivated: { addListener() {} },
+        },
+        storage: {
+          onChanged: {
+            addListener(fn) {
+              changed = fn;
+            },
+          },
+        },
+      },
+    });
+    await new Promise(setImmediate);
+    assert.match(
+      document.body.textContent,
+      /当前上传页已有视频编辑内容，请在原页面继续核对/,
+    );
+    const btn = document.querySelector(`[data-fill="retry-${platform}"]`);
+    assert.ok(btn, `${platform} should keep fill button on needs_attention`);
+    btn.click();
+    await new Promise(setImmediate);
+    const fillMsg = sent.find((m) => m.type === "FILL_CURRENT");
+    assert.equal(fillMsg?.id, `retry-${platform}`);
+    assert.equal(fillMsg?.tabId, 11);
+
+    job.results[platform] = { state: "draft_ready", message: "草稿已保存" };
+    changed({ "publisher.lastUpdate": {} });
+    await new Promise(setImmediate);
+    assert.equal(document.querySelector("[data-fill]"), null);
+  }
+});
+
+test("公众号侧栏填充中展示进度提示并禁用重复点击，不渲染成错误框", async () => {
+  const { document } = parseHTML(
+    '<html><body><div id="app"></div></body></html>',
+  );
+  const job = {
+    id: "wx-progress",
+    kind: "article",
+    title: "公众号进度测试",
+    description: "测试摘要",
+    assets: [],
+    platforms: ["wechat"],
+    results: {
+      wechat: { state: "ready", message: "等待填充" },
+    },
+  };
+  let changed;
+  const source = (
+    await fs.readFile(
+      new URL("../extension/panel.js", import.meta.url),
+      "utf8",
+    )
+  ).replace(/^import[\s\S]*?from\s+["'][^"']+["'];\s*/gm, "");
+  vm.runInNewContext(source, {
+    document,
+    location: { search: "?tabId=9" },
+    URLSearchParams,
+    URL,
+    console,
+    ...model,
+    chrome: {
+      runtime: {
+        sendMessage: async (m) => {
+          if (m.type === "STATE") return { ok: true, jobs: [job] };
+          if (m.type === "TARGET")
+            return {
+              ok: true,
+              target: { id: 9, platform: "wechat", role: "editor" },
+            };
+          if (m.type === "FILL_CURRENT") {
+            job.results.wechat = {
+              state: "opening",
+              message: "正在连接微信公众号",
+            };
+            return { ok: true };
+          }
+          return { ok: true };
+        },
+      },
+      tabs: {
+        onUpdated: { addListener() {} },
+        onActivated: { addListener() {} },
+      },
+      storage: {
+        onChanged: {
+          addListener(fn) {
+            changed = fn;
+          },
+        },
+      },
+    },
+  });
+  await new Promise(setImmediate);
+  const btn = document.querySelector('[data-fill="wx-progress"]');
+  assert.ok(btn);
+  btn.click();
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  const status = document.querySelector('[role="status"]');
+  assert.ok(status);
+  assert.match(status.textContent, /正在连接微信公众号/);
+  assert.equal(document.querySelector(".error"), null);
+  const busyBtn = document.querySelector('[data-fill="wx-progress"]');
+  assert.equal(busyBtn.disabled, true);
+  assert.equal(busyBtn.textContent, "正在填入…");
+
+  job.results.wechat = { state: "uploading", message: "上传公众号图片 1 / 5" };
+  changed({ "publisher.lastUpdate": {} });
+  await new Promise(setImmediate);
+  assert.match(
+    document.querySelector('[role="status"]').textContent,
+    /上传公众号图片 1 \/ 5/,
+  );
+});

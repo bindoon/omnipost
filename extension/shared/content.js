@@ -126,6 +126,21 @@ export function renderArticle(markdown, assets, Parser = globalThis.DOMParser) {
     );
   });
   root
+    .querySelectorAll("pre")
+    .forEach((pre) => {
+      pre.setAttribute(
+        "style",
+        "background:#f6f6f6;padding:14px;max-width:100%;box-sizing:border-box;overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;white-space:pre-wrap;word-break:break-word;border-radius:8px;margin:0 0 14px;font-size:14px;line-height:1.6;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;",
+      );
+      const code = pre.querySelector("code");
+      if (code) {
+        code.setAttribute(
+          "style",
+          "font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14px;background:transparent;padding:0;white-space:pre-wrap;word-break:break-word;",
+        );
+      }
+    });
+  root
     .querySelectorAll("img")
     .forEach((i) =>
       i.setAttribute("style", "max-width:100%;height:auto;border-radius:6px;"),

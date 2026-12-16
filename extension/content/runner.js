@@ -87,7 +87,7 @@ import { pageRole } from "../shared/target.js";
     if (!el || el.disabled || el.getAttribute("aria-disabled") === "true")
       attention("按钮尚不可用，请在平台处理后重试");
     if (
-      /^(发布|发表|投稿|立即投稿|分享|定时发布|Publish|Post|Share)$/i.test(
+      /^(发布|發佈|发表|投稿|立即投稿|分享|定时发布|Publish|Post|Share)$/i.test(
         norm(el.textContent),
       )
     )
@@ -479,13 +479,20 @@ import { pageRole } from "../shared/target.js";
   function plainText(node) {
     if (node.nodeType === 3) return node.textContent;
     if (node.nodeType !== 1 && node.nodeType !== 11) return "";
-    if (node.matches?.("img,button,[role=button],[contenteditable=false]"))
+    if (
+      node.matches?.(
+        "img,button,[role=button],[contenteditable=false],.code-snippet__line-index,.ProseMirror-widget",
+      )
+    )
       return "";
     return [...node.childNodes].map(plainText).join("");
   }
   async function richPaste(el, html, append = false) {
     const editorDocument = el.ownerDocument || document;
-    const previous = plainText(el);
+    const rawPrevious = plainText(el);
+    const previous = /^从这里开始写正文$/.test(norm(rawPrevious))
+      ? ""
+      : rawPrevious;
     if (!append && norm(previous))
       attention("编辑器已有内容，已停住以保留平台中的修改。请新建草稿后重试。");
     el.focus();
@@ -526,25 +533,34 @@ import { pageRole } from "../shared/target.js";
       cancelable: true,
       clipboardData: dt,
     });
-    const accepted = el.dispatchEvent(event);
-    if (accepted) {
+    el.dispatchEvent(event);
+    {
       const started = Date.now();
       while (
-        compact(plainText(el)) === compact(previous) &&
+        compact(plainText(el)) === compact(rawPrevious) &&
         Date.now() - started < 800
       )
         await sleep(40);
-      if (compact(plainText(el)) === compact(previous))
-        editorDocument.execCommand("insertHTML", false, html);
+      if (compact(plainText(el)) === compact(rawPrevious)) {
+        try {
+          editorDocument.execCommand("insertHTML", false, html);
+        } catch {}
+      }
     }
     const expected = compact(previous + tmp.textContent);
+    const matched = () => {
+      const actual = compact(plainText(el));
+      if (actual === expected) return true;
+      if (expected.length >= 20 && actual.includes(expected)) return true;
+      return false;
+    };
     await wait(
-      () => compact(plainText(el)) === expected,
+      matched,
       "平台没有接收完整富文本，请在编辑器中检查",
       5000,
     );
     await sleep(500);
-    if (compact(plainText(el)) !== expected)
+    if (!matched())
       attention("平台未稳定接收正文，已保留当前草稿");
   }
   async function file(task, asset) {
@@ -1083,20 +1099,51 @@ import { pageRole } from "../shared/target.js";
       saved.warnings = ["有段落是核对后补回的，补回的段落可能没有加粗和链接"];
     return saved;
   }
-  function wechatBody() {
+  function wechatTitle() {
+    return field(
+      '#title, #js_title, input[placeholder*="标题"], textarea[placeholder*="标题"], [contenteditable="true"][placeholder*="标题"], [contenteditable="true"][data-placeholder*="标题"]',
+    );
+  }
+  function wechatBody(titleEl = null) {
     const selector =
-      '.ProseMirror[contenteditable="true"], #js_editor [contenteditable="true"], #ueditor_0[contenteditable="true"], [contenteditable="true"][data-placeholder*="正文"], [contenteditable="true"][role="textbox"][aria-label*="正文"]';
-    const direct = field(selector);
+      '.ProseMirror[contenteditable="true"], .ProseMirror[contenteditable=""], #js_editor [contenteditable="true"], #edui1_iframeholder [contenteditable="true"], #ueditor_0[contenteditable="true"], [contenteditable="true"][data-placeholder*="正文"], [contenteditable="true"][role="textbox"][aria-label*="正文"], [contenteditable="true"][aria-label*="正文"]';
+    const pick = (root) =>
+      [...root.querySelectorAll(selector)].find(
+        (el) => el !== titleEl && visible(el),
+      );
+    const direct = pick(document);
     if (direct) return direct;
     for (const iframe of document.querySelectorAll(
-      "#ueditor_0, .edui-editor-iframeholder iframe, #js_editor iframe",
+      "#ueditor_0, .edui-editor-iframeholder iframe, #edui1_iframeholder iframe, #js_editor iframe",
     )) {
       try {
-        if (visible(iframe) && iframe.contentDocument?.body?.isContentEditable)
+        if (!visible(iframe) || !iframe.contentDocument) continue;
+        const inner = pick(iframe.contentDocument);
+        if (inner) return inner;
+        if (iframe.contentDocument.body?.isContentEditable)
           return iframe.contentDocument.body;
       } catch {}
     }
     return null;
+  }
+  function wechatEditorText(el) {
+    if (!el) return "";
+    if (el.matches?.("input,textarea")) return norm(el.value);
+    const text = norm(editorText(el));
+    if (!text || /^从这里开始写正文$/.test(text)) return "";
+    return text;
+  }
+  function parseWechatCredentials(source, current) {
+    const find = (pattern) => pattern.exec(source)?.[1] || "";
+    return {
+      token:
+        current.token ||
+        find(/data:\s*\{[\s\S]*?["']?t["']?\s*:\s*["']([^"']+)["']/) ||
+        find(/["']?token["']?\s*:\s*["'](\d+)["']/),
+      user: current.user || find(/["']?user_name["']?\s*:\s*["']([^"']+)["']/),
+      ticket: current.ticket || find(/["']?ticket["']?\s*:\s*["']([^"']+)["']/),
+      time: current.time || find(/["']?time["']?\s*:\s*["']?(\d+)["']?/),
+    };
   }
   async function wechatArticle(task) {
     auth();
@@ -1107,20 +1154,18 @@ import { pageRole } from "../shared/target.js";
       page.searchParams.get("type") !== "10" ||
       page.searchParams.get("action") !== "edit" ||
       page.searchParams.get("isNew") !== "1" ||
-      page.searchParams.has("appmsgid")
+      Boolean(page.searchParams.get("appmsgid"))
     )
       attention(
         "请在公众号草稿箱点击「新的创作 → 文章」，打开新文章编辑器后再填充；也可在工作台复制微信正文粘贴。",
       );
+    await status(task, "filling", "正在定位公众号标题和正文编辑器");
     const title = await wait(
-      () =>
-        field(
-          '#title, #js_title, input[placeholder*="标题"], textarea[placeholder*="标题"]',
-        ),
+      wechatTitle,
       "未找到公众号文章标题，请在工作台复制标题和微信正文手动粘贴",
     );
     const editor = await wait(
-      wechatBody,
+      () => wechatBody(title),
       "未找到公众号正文编辑器，请在工作台复制微信正文手动粘贴",
     );
     const digest = field(
@@ -1128,10 +1173,10 @@ import { pageRole } from "../shared/target.js";
     );
     const assertEmpty = () => {
       if (
-        norm(title.value || title.textContent) ||
-        norm(plainText(editor)) ||
+        wechatEditorText(title) ||
+        wechatEditorText(editor) ||
         editor.querySelector("img,video,iframe") ||
-        norm(digest?.value || digest?.textContent)
+        wechatEditorText(digest)
       )
         attention(
           "编辑器已有内容，已停止以保留你的修改。请新建文章后重试，或在工作台复制正文手动粘贴。",
@@ -1140,23 +1185,29 @@ import { pageRole } from "../shared/target.js";
     assertEmpty();
     if (!task.prepared?.wechat) throw new Error("缺少微信正文，请重新导入文章");
     await status(task, "filling", "准备公众号新文章正文");
-    let token = page.searchParams.get("token"),
-      user = "",
-      ticket = "",
-      time = "";
+    let creds = {
+      token: page.searchParams.get("token") || "",
+      user: "",
+      ticket: "",
+      time: "",
+    };
     if (task.prepared.wechat.includes("<img")) {
-      const home = await fetch("/", { credentials: "include" });
-      const source = await home.text();
-      const find = (pattern) => pattern.exec(source)?.[1] || "";
-      token ||= find(/data:\s*\{[\s\S]*?t:\s*["']([^"']+)["']/);
-      user = find(/user_name:\s*["']([^"']+)["']/);
-      ticket = find(/ticket:\s*["']([^"']+)["']/);
-      time = find(/time:\s*["'](\d+)["']/);
-      if (!token || !user || !ticket)
+      const inlineScripts = [...document.querySelectorAll("script")]
+        .map((s) => s.textContent || "")
+        .join("\n");
+      if (inlineScripts) creds = parseWechatCredentials(inlineScripts, creds);
+      if (!creds.token || !creds.user || !creds.ticket) {
+        try {
+          const home = await fetch("/", { credentials: "include" });
+          creds = parseWechatCredentials(await home.text(), creds);
+        } catch {}
+      }
+      if (!creds.token || !creds.user || !creds.ticket)
         attention(
           "未读取到公众号图片上传凭据，请重新登录；也可在工作台复制微信正文手动粘贴。",
         );
     }
+    const { token, user, ticket, time } = creds;
     const doc = new DOMParser().parseFromString(
       "<html><body>" + task.prepared.wechat + "</body></html>",
       "text/html",
@@ -1199,7 +1250,12 @@ import { pageRole } from "../shared/target.js";
         credentials: "include",
         body: form,
       });
-      const data = await response.json();
+      let data;
+      try {
+        data = await response.json();
+      } catch {
+        attention("公众号图片上传返回异常，请刷新页面或重新登录后重试");
+      }
       if (data.base_resp?.ret !== 0 || !data.cdn_url)
         attention(
           "公众号图片上传失败：" + (data.base_resp?.err_msg || "请在平台确认"),
@@ -2623,6 +2679,10 @@ import { pageRole } from "../shared/target.js";
       ...(aiVerified ? ["预览已回读 AI 声明"] : []),
       ...(coverVerified ? ["已回读保存后的新封面预览"] : []),
     ];
+    if (!task.fillOnly && !at && !tiktokDialogs().length) {
+      const saved = await saveTikTok(task, evidence, issues, isUploadPage);
+      if (saved) return saved;
+    }
     const review = [
       "视频、封面裁切和可见性",
       ...(task.aiGenerated && !aiVerified ? ["AI 声明"] : []),
@@ -2646,6 +2706,147 @@ import { pageRole } from "../shared/target.js";
       editorUrl: location.href,
       resume: { title: task.title, kind: task.kind },
     };
+  }
+  async function saveTikTok(task, evidence, issues, isUploadPage) {
+    const labels = ["儲存草稿", "存為草稿", "保存草稿", "存草稿", "Save draft"];
+    const findButton = (root = D(), requireEnabled = false) => {
+      for (const label of labels) {
+        const btn = tiktokAction(root, label) || exact(label, root);
+        if (btn && (!requireEnabled || tiktokActionAvailable(btn))) return btn;
+      }
+      return null;
+    };
+    if (!findButton(D(), false)) return null;
+    const uploading = () =>
+      /上傳中|上传中|Uploading|Processing/i.test(D().body.innerText);
+    const saveButton = await wait(
+      () => (!uploading() ? findButton(D(), true) : null),
+      "TikTok 保存草稿按钮尚不可用，请等待视频处理完成后在平台保存",
+      uploading() ? 300000 : 15000,
+    );
+    await status(task, "saving", "保存 TikTok 草稿");
+    const beforeUrl = location.href;
+    click(saveButton);
+    let confirmedModal = false;
+    const confirmLabels = [
+      "儲存草稿",
+      "儲存",
+      "保存草稿",
+      "保存",
+      "Save draft",
+      "Save",
+      "Confirm",
+      "確認",
+      "确定",
+    ];
+    const proof = await wait(
+      () => {
+        const text = D().body.innerText;
+        if (
+          /已儲存至草稿|草稿已儲存|已儲存草稿|已保存至?草稿|草稿已保存|saved to drafts|draft saved|your video has been saved/i.test(
+            text,
+          )
+        )
+          return "TikTok 提示草稿已保存";
+        if (location.href !== beforeUrl && !isUploadPage())
+          return "TikTok 已保存草稿并离开上传页";
+        if (!confirmedModal) {
+          for (const modal of tiktokDialogs()) {
+            for (const label of confirmLabels) {
+              const confirm = tiktokAction(modal, label) || exact(label, modal);
+              if (confirm && tiktokActionAvailable(confirm)) {
+                confirmedModal = true;
+                click(confirm);
+                return false;
+              }
+            }
+          }
+        }
+        return false;
+      },
+      "未确认 TikTok 草稿保存结果，请检查 TikTok Studio 草稿列表，避免重复创建",
+      20000,
+    );
+    const draftUrl =
+      location.href !== beforeUrl && /^https:\/\//.test(location.href)
+        ? location.href
+        : PLATFORMS.tiktok.worksUrl;
+    const saved = result(
+      task,
+      [...evidence, "说明与素材文案一致", proof].join("，"),
+      draftUrl,
+    );
+    const warnings = [...issues, ...(task._notes || [])];
+    if (warnings.length) saved.warnings = warnings;
+    return saved;
+  }
+  async function saveDouyin(task, covered) {
+    const labels = ["暂存离开", "存草稿", "保存草稿"];
+    const findButton = (root = D()) => {
+      const btn = controlByText(labels, root);
+      return btn && !btn.disabled && btn.getAttribute("aria-disabled") !== "true"
+        ? btn
+        : null;
+    };
+    const saveButton = await wait(() => findButton(), "", 5000).catch(
+      () => null,
+    );
+    if (!saveButton)
+      attention(
+        withNotes(
+          task,
+          covered
+            ? "视频、文案和封面已填入抖音，未找到暂存草稿按钮；请核对后手动保存草稿"
+            : "视频与文案已填入抖音，未找到暂存草稿按钮；请检查封面后手动保存草稿",
+        ),
+      );
+    await status(task, "saving", "保存抖音草稿");
+    const beforeUrl = location.href;
+    click(saveButton);
+    let confirmedModal = false;
+    const confirmLabels = ["暂存离开", "确认暂存", "保存草稿", "确定", "确认"];
+    const proof = await wait(
+      () => {
+        const text = D().body.innerText;
+        if (/暂存成功|保存成功|草稿保存成功|已保存至?草稿|已存草稿/.test(text))
+          return "抖音提示草稿保存成功";
+        if (
+          location.href !== beforeUrl &&
+          pageRole(location.href).role !== "editor"
+        )
+          return "抖音已暂存并离开编辑页";
+        if (!confirmedModal) {
+          const modals = queryAll(
+            'dialog[open],[role="dialog"],[aria-modal="true"],.semi-modal,.arco-modal',
+          ).filter(visible);
+          for (const modal of modals) {
+            const confirm = controlByText(confirmLabels, modal);
+            if (
+              confirm &&
+              confirm !== saveButton &&
+              !confirm.disabled &&
+              confirm.getAttribute("aria-disabled") !== "true"
+            ) {
+              confirmedModal = true;
+              click(confirm);
+              return false;
+            }
+          }
+        }
+        return false;
+      },
+      "未确认抖音草稿保存结果，请检查抖音作品管理草稿箱，避免重复创建",
+      20000,
+    );
+    const draftUrl =
+      location.href !== beforeUrl && /^https:\/\//.test(location.href)
+        ? location.href
+        : PLATFORMS.douyin.worksUrl;
+    const saved = result(task, proof, draftUrl);
+    const warnings = [...(task._notes || [])];
+    if (task.aiGenerated) warnings.unshift("发布前请在抖音确认 AI 内容声明");
+    if (warnings.length) saved.warnings = warnings;
+    return saved;
   }
   function exactLeaves(root, label) {
     return queryAll(
@@ -3847,14 +4048,16 @@ import { pageRole } from "../shared/target.js";
             editorText(title) === task.title &&
             compact(editorText(desc)) === compact(copy),
         );
-      attention(
-        withNotes(
-          task,
-          covered
-            ? "视频、文案和封面已填入抖音；请核对后自行发布"
-            : "视频与文案已填入抖音；请检查封面后自行发布",
-        ),
-      );
+      if (task.fillOnly)
+        attention(
+          withNotes(
+            task,
+            covered
+              ? "视频、文案和封面已填入抖音；请核对后自行发布"
+              : "视频与文案已填入抖音；请检查封面后自行发布",
+          ),
+        );
+      return saveDouyin(task, covered);
     }
     const editor = await wait(
       () => field('[data-testid="tweetTextarea_0"][contenteditable=true]'),
@@ -4006,6 +4209,12 @@ import { pageRole } from "../shared/target.js";
     }
     if (message?.type !== "RUN_DRAFT") return false;
     const task = message.task;
+    if (
+      task?.platform === "wechat" &&
+      globalThis.window &&
+      globalThis.window !== globalThis.window.top
+    )
+      return false;
     const platform = PLATFORMS[task.platform];
     // 平台编辑器可能挂在跨子域的 iframe 里（小红书/视频号等），runner 会被
     // 注入到承载表单的 frame；此时 location.origin 不等于配置的 origin。

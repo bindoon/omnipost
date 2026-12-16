@@ -4,6 +4,7 @@ import {
   canFillCurrent,
   shownMessage,
 } from "./shared/model.js";
+import { copyArticleTitle, copyWechatArticle } from "./shared/clipboard.js";
 import { replacementAsset } from "./shared/video-replacement.js";
 
 const app = document.querySelector("#app");
@@ -31,6 +32,16 @@ async function send(type, data = {}) {
 function titleOf(job) {
   return job.overrides?.[target?.platform]?.title ?? job.title;
 }
+const ACTIVE_STATES = new Set([
+  "opening",
+  "uploading",
+  "filling",
+  "saving",
+  "submitting",
+]);
+function isActiveJob(job) {
+  return ACTIVE_STATES.has(job?.results?.[target?.platform]?.state);
+}
 function blockReason(job) {
   if (!target?.platform) return "当前页还不能填充";
   const title = titleOf(job);
@@ -48,6 +59,7 @@ function blockReason(job) {
   } catch (error) {
     return error.message;
   }
+  if (isActiveJob(job)) return "";
   const result = job.results?.[target.platform];
   if (!canFillCurrent(target.platform, result, job.kind))
     return result.message || "已有处理记录，请先检查页面";
@@ -100,6 +112,9 @@ function publishedLine(job) {
 }
 function noteHtml(job) {
   const result = job.results?.[target?.platform];
+  if (isActiveJob(job)) {
+    return `<p class="mt-3 rounded-xl bg-emerald-50 px-3 py-2.5 text-[13px] leading-6 text-emerald-900" role="status">${esc(result.message || "正在填入页面…")}</p>`;
+  }
   const text = ["failed", "needs_attention"].includes(result?.state)
     ? shownMessage(result.message || "")
     : "";
@@ -114,7 +129,10 @@ function reasonHtml(job, reason) {
   return `<p class="error mt-3 rounded-xl bg-orange-50 px-3 py-2.5 text-[13px] leading-6 text-orange-950">${esc(reason)}</p>`;
 }
 function fillButton(job) {
-  return `<button type="button" class="mt-3 h-11 w-full rounded-xl bg-brand text-sm font-medium text-white hover:bg-brand-dark" data-fill="${esc(job.id)}">${job.schedule ? "填入素材和定时" : "填入这个页面"}</button>`;
+  if (isActiveJob(job)) {
+    return `<button type="button" disabled class="mt-3 h-11 w-full cursor-not-allowed rounded-xl bg-brand text-sm font-medium text-white opacity-60" data-fill="${esc(job.id)}">正在填入…</button>`;
+  }
+  return `<button type="button" class="mt-3 h-11 w-full rounded-xl bg-brand text-sm font-medium text-white hover:bg-brand-dark disabled:opacity-60" data-fill="${esc(job.id)}">${job.schedule ? "填入素材和定时" : "填入这个页面"}</button>`;
 }
 function videoCard(job) {
   const reason = blockReason(job);
@@ -134,7 +152,7 @@ function videoCard(job) {
 }
 function articleCard(job) {
   const reason = blockReason(job);
-  return `<article class="card mt-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"><h2 class="text-lg font-semibold leading-snug text-slate-900">${esc(titleOf(job))}</h2>${publishedLine(job)}<p class="mt-2 text-[13px] leading-6 text-slate-600">${esc((job.overrides?.wechat?.description ?? job.description) || "文章正文与配图")}</p>${noteHtml(job)}${reason ? reasonHtml(job, reason) : fillButton(job)}<p class="mt-3 text-xs leading-5 text-slate-500">填充失败时，可在完整工作台复制微信正文粘贴。</p></article>`;
+  return `<article class="card mt-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"><h2 class="text-lg font-semibold leading-snug text-slate-900">${esc(titleOf(job))}</h2>${publishedLine(job)}<p class="mt-2 text-[13px] leading-6 text-slate-600">${esc((job.overrides?.wechat?.description ?? job.description) || "文章正文与配图")}</p>${noteHtml(job)}${reason ? reasonHtml(job, reason) : fillButton(job)}<div class="mt-2.5 grid grid-cols-3 gap-2"><button type="button" class="col-span-2 h-9 rounded-lg border border-emerald-600 bg-emerald-50/70 text-xs font-medium text-emerald-800 hover:bg-emerald-100" data-copy-wx="${esc(job.id)}">复制微信正文</button><button type="button" class="h-9 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50" data-copy-title="${esc(job.id)}">复制标题</button></div><p class="mt-2 text-xs leading-5 text-emerald-700" data-copy-status-for="${esc(job.id)}"></p><p class="mt-1 text-xs leading-5 text-slate-500">也可点「复制微信正文」后在公众号正文区 Cmd+V 粘贴。</p></article>`;
 }
 function replacementCard(job) {
   const asset = replacementAsset(job, target.platform);
@@ -154,7 +172,18 @@ function render() {
   const name = target?.platform ? PLATFORMS[target.platform].name : "当前页";
   const article = target?.platform === "wechat";
   const kind = article ? "article" : "video";
-  const items = jobs.filter((j) => j.kind === kind);
+  const rawItems = jobs.filter((j) => j.kind === kind);
+  const items = article
+    ? (() => {
+        const seen = new Set();
+        return rawItems.filter((j) => {
+          const key = j.articleId || titleOf(j).trim() || j.id;
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        });
+      })()
+    : rawItems;
   const guide = guideBar();
   const heading = (text) =>
     `<header class="mb-1"><h1 class="text-base font-semibold text-slate-900">${text}</h1></header>`;
@@ -454,8 +483,56 @@ app.addEventListener("click", async (e) => {
       await showCover(b.dataset.coverJob, b.dataset.coverId);
       return;
     }
+    if (b.dataset.copyWx) {
+      const job = jobs.find((j) => j.id === b.dataset.copyWx);
+      const status = b.closest("article")?.querySelector(
+        `[data-copy-status-for="${b.dataset.copyWx}"]`,
+      );
+      if (!job) return;
+      b.disabled = true;
+      if (status) status.textContent = "正在准备微信正文…";
+      try {
+        await copyWechatArticle(job, {
+          images: true,
+          readAsset: async (asset) => {
+            const r = await send("UI_ASSET", {
+              id: job.id,
+              assetId: asset.id,
+            });
+            return new Blob(
+              r.chunks.map((chunk) =>
+                Uint8Array.from(atob(chunk), (c) => c.charCodeAt(0)),
+              ),
+              { type: asset.type || "image/png" },
+            );
+          },
+        });
+        if (status)
+          status.textContent = "已复制微信正文，请在公众号正文区 Cmd+V 粘贴。";
+      } catch (copyErr) {
+        if (status) status.textContent = copyErr.message || "复制失败";
+      } finally {
+        b.disabled = false;
+      }
+      return;
+    }
+    if (b.dataset.copyTitle) {
+      const job = jobs.find((j) => j.id === b.dataset.copyTitle);
+      const status = b.closest("article")?.querySelector(
+        `[data-copy-status-for="${b.dataset.copyTitle}"]`,
+      );
+      if (!job) return;
+      try {
+        await copyArticleTitle(job);
+        if (status) status.textContent = "已复制标题。";
+      } catch (copyErr) {
+        if (status) status.textContent = copyErr.message || "复制失败";
+      }
+      return;
+    }
     if (b.dataset.fill) {
       b.disabled = true;
+      b.textContent = "正在填入…";
       await send("FILL_CURRENT", { id: b.dataset.fill, tabId });
       await load();
     }

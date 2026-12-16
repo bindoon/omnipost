@@ -464,10 +464,100 @@ export const MCP_TOOLS = [
       additionalProperties: false,
     },
   },
+  // ---- WeChat Official Account Articles (Persona-guided) ----
+  {
+    name: "omnipost_get_article_context",
+    description:
+      "Get complete writing context for WeChat Official Account articles: Persona Soul, all Persona writing guide docs (including 'article-guide'), WeChat channel config, optional projects, and existing articles list. Always call this before writing a new article.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        personaId: { type: "string", description: "Optional persona ID." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "omnipost_list_articles",
+    description: "List WeChat Official Account articles stored in Omnipost Studio.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        projectId: { type: "string", description: "Optional project ID or slug filter." },
+        status: { type: "string", enum: ["drafting", "ready", "published"] },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "omnipost_get_article",
+    description: "Get full Markdown content, images, and WeChat publish history for an article.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        articleId: { type: "string", description: "Article ID or slug." },
+      },
+      required: ["articleId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "omnipost_upsert_article",
+    description:
+      "Create or update a WeChat Official Account article in Omnipost Studio (syncing a permanent copy of the article content & metadata to the platform).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "Existing article ID to update." },
+        slug: { type: "string", description: "Optional stable slug." },
+        projectId: { type: "string", description: "Optional related series project ID or slug." },
+        title: { type: "string", description: "Article title (max 64 chars for WeChat)." },
+        summary: { type: "string", description: "WeChat article summary/digest (max 120 chars)." },
+        contentMarkdown: { type: "string", description: "Full article body in Markdown." },
+        assets: {
+          type: "array",
+          description: "Optional article image assets referencing local files or OSS keys.",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              name: { type: "string" },
+              source: { type: "string" },
+              storageDriver: { type: "string" },
+              storageKey: { type: "string" },
+              mimeType: { type: "string" },
+              byteSize: { type: "number" },
+            },
+          },
+        },
+        status: { type: "string", enum: ["drafting", "ready", "published"] },
+      },
+      required: ["title"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "omnipost_publish_article",
+    description:
+      "Push a stored Omnipost Studio article as a draft to WeChat Official Account (wechat) ONLY.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        articleId: { type: "string", description: "Article ID or slug." },
+        stage: {
+          type: "boolean",
+          description: "If true, stage in Chrome extension side panel for manual fill instead of auto-opening.",
+        },
+        aiGenerated: { type: "boolean", description: "Mark AI-generated disclosure." },
+      },
+      required: ["articleId"],
+      additionalProperties: false,
+    },
+  },
   {
     name: "omnipost_draft_article",
     description:
-      "Import a local Markdown article (with its local images) and push draft tasks to selected platforms (wechat, xiaohongshu, x).",
+      "Import a local Markdown article (with its local images), sync a copy into Omnipost Studio's article library, and push a draft task to WeChat Official Account (wechat) ONLY.",
     inputSchema: {
       type: "object",
       properties: {
@@ -475,16 +565,16 @@ export const MCP_TOOLS = [
           type: "string",
           description: "Absolute local path to the Markdown (.md) article file.",
         },
-        platforms: {
-          type: "array",
-          items: { type: "string", enum: ["wechat", "xiaohongshu", "x"] },
-          description: "Target platforms. Defaults to ['wechat', 'xiaohongshu', 'x'].",
+        projectId: {
+          type: "string",
+          description: "Optional related series project ID or slug to link in Omnipost Studio.",
         },
         title: { type: "string", description: "Optional title override." },
+        summary: { type: "string", description: "Optional WeChat article summary (max 120 chars)." },
         overrides: {
           type: "object",
           description:
-            "Optional per-platform overrides object keyed by platform id (title, description, tags).",
+            "Optional WeChat overrides object (title, description).",
         },
         aiGenerated: {
           type: "boolean",
@@ -682,6 +772,199 @@ export const MCP_TOOLS = [
       additionalProperties: false,
     },
   },
+
+  // ---- Cloud TTS (Alibaba Cloud Bailian CosyVoice voice cloning & synthesis) ----
+  {
+    name: "omnipost_tts_clone_voice",
+    description:
+      "Clone a custom CosyVoice voice on Alibaba Cloud Bailian (Model Studio) from a local reference audio file (audioPath), an Omnipost Brand Kit voice asset (assetId), or a public audioUrl. Automatically caches voiceId by audio SHA-256 + model and saves it to Persona voiceConfig for reuse across machines.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        audioPath: {
+          type: "string",
+          description: "Absolute local path to a clean 10-20s reference voice file (.wav/.mp3/.m4a, <=10MB).",
+        },
+        assetId: {
+          type: "string",
+          description: "Optional Omnipost Brand Kit voice asset ID (alternative to audioPath).",
+        },
+        audioUrl: {
+          type: "string",
+          description: "Optional publicly accessible audio URL (alternative to audioPath).",
+        },
+        model: {
+          type: "string",
+          enum: [
+            "cosyvoice-v3.5-plus",
+            "cosyvoice-v3.5-flash",
+            "cosyvoice-v3-flash",
+            "cosyvoice-v3-plus",
+            "cosyvoice-v2",
+          ],
+          description: "Target CosyVoice model (must match synthesis model; default cosyvoice-v3.5-plus).",
+        },
+        prefix: {
+          type: "string",
+          description: "Optional alphanumeric voice prefix (max 10 chars, e.g. 'qianchen').",
+        },
+        languageHints: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional single-element language hint array, e.g. ['zh'] or ['en'].",
+        },
+        enablePreprocess: {
+          type: "boolean",
+          description: "Enable denoising/enhancement during voice cloning (default false for clean studio voice).",
+        },
+        saveToPersona: {
+          type: "boolean",
+          description: "Save the cloned voiceId as the default CosyVoice voice in Persona voiceConfig (default true).",
+        },
+        forceNew: {
+          type: "boolean",
+          description: "Bypass local SHA-256 voice cache and enroll a fresh voiceId (default false).",
+        },
+        personaId: { type: "string", description: "Optional persona ID." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "omnipost_tts_list_voices",
+    description:
+      "List cloned CosyVoice voices registered on Alibaba Cloud Bailian plus local Omnipost TTS status and active voiceId.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prefix: { type: "string", description: "Optional voice prefix filter." },
+        pageIndex: { type: "integer", description: "Optional page index (default 0)." },
+        pageSize: { type: "integer", description: "Optional page size (default 20)." },
+        personaId: { type: "string", description: "Optional persona ID." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "omnipost_tts_delete_voice",
+    description:
+      "Delete a cloned CosyVoice voice from Alibaba Cloud Bailian and remove it from Omnipost's local voice cache.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        voiceId: { type: "string", description: "CosyVoice voice_id to delete." },
+        personaId: { type: "string", description: "Optional persona ID." },
+      },
+      required: ["voiceId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "omnipost_tts_synthesize",
+    description:
+      "Cloud TTS synthesis powered by Alibaba Cloud Bailian CosyVoice (drop-in replacement for local IndexTTS-2.5). Provide script text (text, segments array for per-sentence WAVs + manifest.json, or episodeId) and optionally reference audio (audioPath/assetId) or voiceId. Automatically clones & caches voice on first use, applies Omnipost's merged pronunciation lexicon (SSML <phoneme> / homophone fallback), enforces speech-rate config, and returns local WAV/MP3 paths plus duration and charsPerSec telemetry.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        text: {
+          type: "string",
+          description: "Single narration script text to synthesize.",
+        },
+        segments: {
+          type: "array",
+          description:
+            "Optional array of narration segments for per-sentence synthesis (writes individual WAV/MP3 files + manifest.json for videos-cut).",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string", description: "Segment ID / filename stem (e.g. 's01')." },
+              text: { type: "string", description: "Segment spoken text." },
+              rate: { type: "number", description: "Optional per-segment speech rate (0.5-2.0)." },
+              pitch: { type: "number", description: "Optional per-segment pitch (0.5-2.0)." },
+              volume: { type: "number", description: "Optional per-segment volume (0-100)." },
+              outputPath: { type: "string", description: "Optional explicit output path for this segment." },
+            },
+            required: ["text"],
+          },
+        },
+        episodeId: {
+          type: "string",
+          description: "Optional Omnipost episode ID; uses its active script version when text/segments are omitted.",
+        },
+        project: {
+          type: "string",
+          description: "Optional project ID or slug to load merged pronunciation lexicon and speech-rate config.",
+        },
+        voiceId: {
+          type: "string",
+          description: "Optional explicit CosyVoice voice_id. Omit to use Persona default or auto-clone from audioPath/assetId.",
+        },
+        audioPath: {
+          type: "string",
+          description: "Optional absolute path to reference voice audio; auto-clones once and reuses cached voiceId.",
+        },
+        assetId: {
+          type: "string",
+          description: "Optional Omnipost Brand Kit voice asset ID; auto-clones once and reuses cached voiceId.",
+        },
+        audioUrl: {
+          type: "string",
+          description: "Optional public URL to reference voice audio.",
+        },
+        model: {
+          type: "string",
+          enum: [
+            "cosyvoice-v3.5-plus",
+            "cosyvoice-v3.5-flash",
+            "cosyvoice-v3-flash",
+            "cosyvoice-v3-plus",
+            "cosyvoice-v2",
+          ],
+          description: "CosyVoice model (default from Persona voiceConfig or cosyvoice-v3.5-plus).",
+        },
+        format: {
+          type: "string",
+          enum: ["wav", "mp3", "pcm"],
+          description: "Output audio format (default 'wav').",
+        },
+        sampleRate: {
+          type: "integer",
+          description: "Audio sample rate in Hz (default 24000).",
+        },
+        rate: {
+          type: "number",
+          description: "Speech speed multiplier 0.5-2.0 (defaults to Persona/Project voiceConfig.speedRate).",
+        },
+        pitch: {
+          type: "number",
+          description: "Pitch multiplier 0.5-2.0 (default 1.0).",
+        },
+        volume: {
+          type: "number",
+          description: "Volume 0-100 (default 50).",
+        },
+        lexiconMode: {
+          type: "string",
+          enum: ["ssml", "homophone", "none"],
+          description: "How to apply Omnipost pronunciation lexicon (default 'ssml').",
+        },
+        outputPath: {
+          type: "string",
+          description: "Optional absolute local output file path for single-text synthesis.",
+        },
+        outputDir: {
+          type: "string",
+          description: "Optional absolute local output directory for batch segments synthesis + manifest.json.",
+        },
+        saveToPersona: {
+          type: "boolean",
+          description: "When auto-cloning from audioPath/assetId, also save as Persona default voice (default false).",
+        },
+        personaId: { type: "string", description: "Optional persona ID." },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 function jsonRpcError(id, code, message) {
@@ -774,16 +1057,58 @@ export function createMcpHandler(service) {
       // ---- Direct / legacy publish tools ----
       case "omnipost_health":
         return service.getHealth();
+      case "omnipost_get_article_context":
+        return await service.studio.getArticleContext(userId, args.personaId);
+      case "omnipost_list_articles":
+        return {
+          articles: await service.studio.listArticles(userId, {
+            projectId: args.projectId,
+            status: args.status,
+          }),
+        };
+      case "omnipost_get_article":
+        return await service.getArticleWithJobs(userId, args.articleId);
+      case "omnipost_upsert_article":
+        return await service.studio.upsertArticle(userId, {
+          ...args,
+          source: "mcp",
+        });
+      case "omnipost_publish_article":
+        return await service.publishArticle(userId, args.articleId, args);
       case "omnipost_draft_article": {
         const task = await importTask("article", args.filePath, {
-          platforms: args.platforms,
+          platforms: ["wechat"],
           title: args.title,
+          description: args.summary,
           overrides: args.overrides,
           aiGenerated: args.aiGenerated,
           id: args.id,
         });
+        const syncedArticle = await service.studio.upsertArticle(userId, {
+          projectId: args.projectId,
+          title: task.title,
+          summary: args.summary || task.description || "",
+          contentMarkdown: task.markdown,
+          assets: (task.assets || []).map((a) => ({
+            id: a.id,
+            name: a.name,
+            source: a.source || a.path || a.name,
+            storageDriver: "local_fs",
+            storageKey: a.filePath,
+            mimeType: a.type,
+            byteSize: a.size,
+          })),
+          status: "ready",
+          source: "mcp",
+        });
         const { value } = await service.createJob(task);
-        return format(value);
+        await service.studio.linkArticlePublishJob(userId, {
+          articleId: syncedArticle.id,
+          jobId: value.id,
+          platform: "wechat",
+          mode: "draft",
+        });
+        return { ...format(value), articleId: syncedArticle.id };
       }
       case "omnipost_video": {
         const task = await importTask("video", args.filePath, {
@@ -821,6 +1146,23 @@ export function createMcpHandler(service) {
         return service.replaceVideo(args.id, args.platform, args.workId);
       case "omnipost_delete_job":
         return service.deleteJob(args.id);
+
+      // ---- Cloud TTS tools ----
+      case "omnipost_tts_clone_voice":
+        return await service.cloneTtsVoice(userId, args);
+      case "omnipost_tts_list_voices": {
+        const [status, remote] = await Promise.all([
+          service.getTtsStatus(userId, args.personaId),
+          service.listTtsVoices(args),
+        ]);
+        return { status, ...remote };
+      }
+      case "omnipost_tts_delete_voice":
+        return await service.deleteTtsVoice(userId, args.voiceId, {
+          personaId: args.personaId,
+        });
+      case "omnipost_tts_synthesize":
+        return await service.synthesizeTts(userId, args);
       default:
         throw Object.assign(new Error("Unknown tool: " + name), {
           rpcCode: -32601,

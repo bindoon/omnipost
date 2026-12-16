@@ -55,6 +55,9 @@ const STORYBOARD_STAGES = new Set(["rough", "timed"]);
 export const DEFAULT_VOICE_CONFIG = {
   ttsEngine: "IndexTTS-2.5",
   referenceAssetId: "",
+  cosyVoiceId: "",
+  cosyVoiceModel: "cosyvoice-v3.5-plus",
+  cosyVoiceCache: {},
   speedRate: 1.0,
   durationFactor: 1.0,
   maxDurationFactor: 1.05,
@@ -77,9 +80,20 @@ const DEFAULT_PUBLISH_CONFIG = {
 function normalizeVoiceConfig(raw = {}, fallback = DEFAULT_VOICE_CONFIG) {
   const src = raw && typeof raw === "object" ? raw : {};
   const num = (v, fb) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : fb);
+  const rawCache =
+    src.cosyVoiceCache && typeof src.cosyVoiceCache === "object"
+      ? src.cosyVoiceCache
+      : fallback.cosyVoiceCache && typeof fallback.cosyVoiceCache === "object"
+        ? fallback.cosyVoiceCache
+        : {};
   return {
     ttsEngine: String(src.ttsEngine || fallback.ttsEngine || "IndexTTS-2.5"),
     referenceAssetId: String(src.referenceAssetId ?? fallback.referenceAssetId ?? ""),
+    cosyVoiceId: String(src.cosyVoiceId ?? fallback.cosyVoiceId ?? ""),
+    cosyVoiceModel: String(
+      src.cosyVoiceModel || fallback.cosyVoiceModel || "cosyvoice-v3.5-plus",
+    ),
+    cosyVoiceCache: { ...rawCache },
     speedRate: num(src.speedRate, fallback.speedRate),
     durationFactor: num(src.durationFactor, fallback.durationFactor),
     maxDurationFactor: num(src.maxDurationFactor, fallback.maxDurationFactor),
@@ -97,6 +111,8 @@ function normalizeProjectVoiceConfig(raw = {}) {
   return {
     inheritGlobal,
     ...(src.ttsEngine ? { ttsEngine: String(src.ttsEngine) } : {}),
+    ...(src.cosyVoiceId ? { cosyVoiceId: String(src.cosyVoiceId) } : {}),
+    ...(src.cosyVoiceModel ? { cosyVoiceModel: String(src.cosyVoiceModel) } : {}),
     ...(Number.isFinite(Number(src.speedRate)) ? { speedRate: Number(src.speedRate) } : {}),
     ...(Number.isFinite(Number(src.durationFactor)) ? { durationFactor: Number(src.durationFactor) } : {}),
     ...(Number.isFinite(Number(src.maxDurationFactor)) ? { maxDurationFactor: Number(src.maxDurationFactor) } : {}),
@@ -521,7 +537,37 @@ export async function createStudioStore(dataDir) {
     CREATE INDEX IF NOT EXISTS idx_assets_scope ON assets(user_id, scope, scope_id);
     CREATE INDEX IF NOT EXISTS idx_persona_docs ON persona_docs(user_id, persona_id, sort_order, created_at);
     CREATE INDEX IF NOT EXISTS idx_ep_publishes_episode ON episode_publishes(user_id, episode_id, created_at DESC);
+    CREATE TABLE IF NOT EXISTS articles (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      persona_id TEXT NOT NULL REFERENCES personas(id) ON DELETE CASCADE,
+      project_id TEXT,
+      slug TEXT NOT NULL,
+      title TEXT NOT NULL,
+      summary TEXT NOT NULL DEFAULT '',
+      content_markdown TEXT NOT NULL DEFAULT '',
+      cover_image_key TEXT NOT NULL DEFAULT '',
+      assets TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'drafting',
+      wechat_published_at TEXT,
+      source TEXT NOT NULL DEFAULT 'user',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS article_publishes (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+      job_id TEXT NOT NULL,
+      platform TEXT NOT NULL DEFAULT 'wechat',
+      mode TEXT NOT NULL DEFAULT 'draft',
+      created_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_pronunciation_scope ON pronunciation_entries(user_id, scope, scope_id);
+    CREATE INDEX IF NOT EXISTS idx_articles_persona ON articles(user_id, persona_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_article_publishes ON article_publishes(user_id, article_id, created_at DESC);
   `);
 
   // Safe migration for existing databases created before publish_config existed.
@@ -1689,6 +1735,254 @@ export async function createStudioStore(dataDir) {
     };
   }
 
+  const ARTICLE_STATUSES = new Set(["drafting", "ready", "published"]);
+
+  function mapArticle(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      userId: row.user_id,
+      personaId: row.persona_id,
+      projectId: row.project_id || null,
+      slug: row.slug,
+      title: row.title,
+      summary: row.summary || "",
+      contentMarkdown: row.content_markdown || "",
+      coverImageKey: row.cover_image_key || "",
+      assets: parseJson(row.assets, []),
+      status: row.status || "drafting",
+      wechatPublishedAt: row.wechat_published_at || null,
+      source: row.source || "user",
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  function resolveArticleRow(userId, idOrSlug) {
+    if (!idOrSlug) return null;
+    return (
+      db
+        .prepare(
+          `SELECT * FROM articles WHERE user_id = ? AND (id = ? OR slug = ?) LIMIT 1`,
+        )
+        .get(userId, idOrSlug, idOrSlug) || null
+    );
+  }
+
+  function listArticles(userId, opts = {}) {
+    const persona = resolvePersonaRow(userId, opts.personaId);
+    if (!persona) return [];
+    const clauses = ["a.user_id = ?", "a.persona_id = ?"];
+    const params = [userId, persona.id];
+    if (opts.projectId) {
+      const proj = resolveProjectRow(userId, opts.projectId);
+      if (proj) {
+        clauses.push("a.project_id = ?");
+        params.push(proj.id);
+      }
+    }
+    if (opts.status && ARTICLE_STATUSES.has(opts.status)) {
+      clauses.push("a.status = ?");
+      params.push(opts.status);
+    }
+    const rows = db
+      .prepare(
+        `SELECT a.*,
+                (SELECT COUNT(*) FROM article_publishes p WHERE p.article_id = a.id) AS publish_count,
+                (SELECT job_id FROM article_publishes p WHERE p.article_id = a.id ORDER BY p.created_at DESC LIMIT 1) AS latest_job_id
+         FROM articles a
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY a.updated_at DESC, a.created_at DESC`,
+      )
+      .all(...params);
+    return rows.map((row) => ({
+      ...mapArticle(row),
+      publishCount: Number(row.publish_count || 0),
+      latestJobId: row.latest_job_id || null,
+    }));
+  }
+
+  function getArticle(userId, idOrSlug) {
+    const row = resolveArticleRow(userId, idOrSlug);
+    if (!row) throw new Error("文章不存在");
+    const article = mapArticle(row);
+    const publishes = db
+      .prepare(
+        `SELECT * FROM article_publishes WHERE user_id = ? AND article_id = ? ORDER BY created_at DESC`,
+      )
+      .all(userId, article.id)
+      .map((p) => ({
+        id: p.id,
+        articleId: p.article_id,
+        jobId: p.job_id,
+        platform: p.platform || "wechat",
+        mode: p.mode || "draft",
+        createdAt: p.created_at,
+      }));
+    return { ...article, publishes };
+  }
+
+  function upsertArticle(userId, input = {}) {
+    const persona = resolvePersonaRow(userId, input.personaId);
+    if (!persona) throw new Error("人设不存在");
+    const existing = input.id
+      ? resolveArticleRow(userId, input.id)
+      : input.slug
+        ? resolveArticleRow(userId, input.slug)
+        : null;
+    let projectId = existing?.project_id || null;
+    if (input.projectId !== undefined) {
+      if (!input.projectId) {
+        projectId = null;
+      } else {
+        const proj = resolveProjectRow(userId, input.projectId);
+        projectId = proj ? proj.id : null;
+      }
+    }
+    const tsNow = nowIso();
+    if (existing) {
+      const title =
+        input.title !== undefined
+          ? String(input.title).trim()
+          : existing.title;
+      if (!title) throw new Error("文章标题不能为空");
+      const slug =
+        input.slug !== undefined ? slugify(input.slug) : existing.slug;
+      const summary =
+        input.summary !== undefined ? String(input.summary) : existing.summary;
+      const contentMarkdown =
+        input.contentMarkdown !== undefined
+          ? String(input.contentMarkdown)
+          : existing.content_markdown;
+      const coverImageKey =
+        input.coverImageKey !== undefined
+          ? String(input.coverImageKey || "")
+          : existing.cover_image_key;
+      const assets =
+        input.assets !== undefined
+          ? JSON.stringify(Array.isArray(input.assets) ? input.assets : [])
+          : existing.assets || "[]";
+      const status =
+        input.status && ARTICLE_STATUSES.has(input.status)
+          ? input.status
+          : existing.status;
+      const wechatPublishedAt =
+        input.wechatPublishedAt !== undefined
+          ? input.wechatPublishedAt || null
+          : existing.wechat_published_at;
+      db.prepare(
+        `UPDATE articles
+         SET project_id = ?, slug = ?, title = ?, summary = ?, content_markdown = ?, cover_image_key = ?, assets = ?, status = ?, wechat_published_at = ?, updated_at = ?
+         WHERE user_id = ? AND id = ?`,
+      ).run(
+        projectId,
+        slug,
+        title,
+        summary,
+        contentMarkdown,
+        coverImageKey,
+        assets,
+        status,
+        wechatPublishedAt,
+        tsNow,
+        userId,
+        existing.id,
+      );
+      return getArticle(userId, existing.id);
+    }
+    const title = String(input.title || "").trim();
+    if (!title) throw new Error("文章标题不能为空");
+    const id = crypto.randomUUID();
+    const baseSlug = slugify(input.slug || title);
+    const slugExists = resolveArticleRow(userId, baseSlug);
+    const slug = slugExists
+      ? `${baseSlug}-${crypto.randomBytes(2).toString("hex")}`
+      : baseSlug;
+    const status = ARTICLE_STATUSES.has(input.status) ? input.status : "drafting";
+    const source = input.source === "mcp" ? "mcp" : "user";
+    db.prepare(
+      `INSERT INTO articles
+       (id, user_id, persona_id, project_id, slug, title, summary, content_markdown, cover_image_key, assets, status, wechat_published_at, source, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      userId,
+      persona.id,
+      projectId,
+      slug,
+      title,
+      String(input.summary || ""),
+      String(input.contentMarkdown || ""),
+      String(input.coverImageKey || ""),
+      JSON.stringify(Array.isArray(input.assets) ? input.assets : []),
+      status,
+      input.wechatPublishedAt || null,
+      source,
+      tsNow,
+      tsNow,
+    );
+    return getArticle(userId, id);
+  }
+
+  function deleteArticle(userId, id) {
+    const res = db
+      .prepare(`DELETE FROM articles WHERE user_id = ? AND id = ?`)
+      .run(userId, id);
+    if (!res.changes) throw new Error("文章不存在");
+    return { ok: true, id };
+  }
+
+  function linkArticlePublishJob(userId, input) {
+    const id = crypto.randomUUID();
+    const tsNow = nowIso();
+    db.prepare(
+      `INSERT INTO article_publishes (id, user_id, article_id, job_id, platform, mode, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      userId,
+      input.articleId,
+      input.jobId,
+      "wechat",
+      input.mode || "draft",
+      tsNow,
+    );
+    return { id, ...input, platform: "wechat", createdAt: tsNow };
+  }
+
+  function getArticleContext(userId, personaId) {
+    const persona = getPersona(userId, personaId);
+    const articles = listArticles(userId, { personaId: persona.id });
+    const projects = listProjects(userId, persona.id);
+    const articleGuide =
+      persona.docs.find((d) => d.slug === "article-guide") ||
+      persona.docs.find((d) => d.category === "guide") ||
+      null;
+    return {
+      persona: {
+        id: persona.id,
+        name: persona.name,
+        tagline: persona.tagline,
+        soulMarkdown: persona.soulMarkdown,
+        docs: persona.docs,
+        articleGuide,
+        wechatChannel: persona.publishConfig?.channels?.wechat || {},
+      },
+      targetPlatform: "wechat",
+      projects: projects.map((p) => ({ id: p.id, slug: p.slug, title: p.title })),
+      articles: articles.map((a) => ({
+        id: a.id,
+        slug: a.slug,
+        title: a.title,
+        summary: a.summary,
+        status: a.status,
+        projectId: a.projectId,
+        wechatPublishedAt: a.wechatPublishedAt,
+        updatedAt: a.updatedAt,
+      })),
+    };
+  }
+
   return {
     driver: "sqlite",
     storage,
@@ -1724,6 +2018,12 @@ export async function createStudioStore(dataDir) {
     upsertLexiconEntries,
     deleteLexiconEntry,
     getMergedLexicon,
+    listArticles,
+    getArticle,
+    upsertArticle,
+    deleteArticle,
+    linkArticlePublishJob,
+    getArticleContext,
     close() {
       db.close();
     },

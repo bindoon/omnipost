@@ -74,10 +74,50 @@ test("目标限定原发布页，拒绝同域其他页、伪造域名与重复�
     }),
     "douyin",
   );
+  douyin.results.douyin = {
+    state: "needs_attention",
+    message: "当前上传页已有视频编辑内容，请在原页面继续核对",
+  };
+  assert.equal(
+    target.assertTarget(douyin, {
+      url: "https://creator.douyin.com/creator-micro/content/upload",
+    }),
+    "douyin",
+  );
+  douyin.results.douyin = { state: "draft_ready" };
+  assert.throws(
+    () =>
+      target.assertTarget(douyin, {
+        url: "https://creator.douyin.com/creator-micro/content/upload",
+      }),
+    /处理记录/,
+  );
   assert.throws(() =>
     target.assertTarget(douyin, {
       url: "https://creator.douyin.com/creator-micro/home",
     }),
+  );
+  const tiktok = task();
+  tiktok.platforms = ["tiktok"];
+  tiktok.results = {
+    tiktok: {
+      state: "needs_attention",
+      message: "当前上传页已有视频编辑内容，请在原页面继续核对",
+    },
+  };
+  assert.equal(
+    target.assertTarget(tiktok, {
+      url: "https://www.tiktok.com/tiktokstudio/upload",
+    }),
+    "tiktok",
+  );
+  tiktok.results.tiktok = { state: "draft_ready" };
+  assert.throws(
+    () =>
+      target.assertTarget(tiktok, {
+        url: "https://www.tiktok.com/tiktokstudio/upload",
+      }),
+    /处理记录/,
   );
   assert.equal(
     target.surfaceFor("https://creator.xiaohongshu.com/publish/publish"),

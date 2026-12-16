@@ -169,7 +169,9 @@ export async function handleStudioRoute(
     }
 
     // Local filesystem storage mode (.local/uploads/<kind>/)
-    const safeKind = ["video", "cover", "asset"].includes(kind) ? kind : "asset";
+    const safeKind = ["video", "cover", "asset", "article"].includes(kind)
+      ? kind
+      : "asset";
     const safeBase = path
       .basename(fileName, ext)
       .replace(/[^\p{L}\p{N}._-]+/gu, "-")
@@ -233,6 +235,20 @@ export async function handleStudioRoute(
       return true;
     }
     await streamLocalFile(req, res, a.storageKey, a.mimeType);
+    return true;
+  }
+  if (
+    req.method === "GET" &&
+    (m = /^\/api\/media\/article\/([\w-]+)\/([\w-]+)$/.exec(url.pathname))
+  ) {
+    const article = await studio.getArticle(userId, m[1]).catch(() => null);
+    const a = (article?.assets || []).find((item) => item.id === m[2]);
+    if (!a) return reply(res, 404, { error: "Article image not found" });
+    if (a.storageDriver === "oss" && studio.storage?.isOssEnabled()) {
+      redirectOss(res, studio, a.storageKey);
+      return true;
+    }
+    await streamLocalFile(req, res, a.storageKey, a.mimeType || "image/png");
     return true;
   }
 
@@ -500,6 +516,121 @@ export async function handleStudioRoute(
       reply(res, 200, await studio.deleteEpisode(userId, m[1]));
       return true;
     }
+  }
+
+  // ---- Articles (WeChat Official Account) ----
+  if (url.pathname === "/api/articles/context" && req.method === "GET") {
+    const personaId = url.searchParams.get("personaId") || undefined;
+    reply(res, 200, await studio.getArticleContext(userId, personaId));
+    return true;
+  }
+  if (url.pathname === "/api/articles") {
+    if (req.method === "GET") {
+      reply(res, 200, {
+        articles: await studio.listArticles(userId, {
+          personaId: url.searchParams.get("personaId") || undefined,
+          projectId: url.searchParams.get("projectId") || undefined,
+          status: url.searchParams.get("status") || undefined,
+        }),
+      });
+      return true;
+    }
+    if (req.method === "POST") {
+      reply(
+        res,
+        201,
+        await studio.upsertArticle(userId, {
+          ...(await body(req)),
+          source: "user",
+        }),
+      );
+      return true;
+    }
+  }
+  if (
+    (m = /^\/api\/articles\/([\w-]+)\/publish$/.exec(url.pathname)) &&
+    req.method === "POST"
+  ) {
+    reply(
+      res,
+      201,
+      await service.publishArticle(userId, m[1], await body(req)),
+    );
+    return true;
+  }
+  if ((m = /^\/api\/articles\/([\w-]+)$/.exec(url.pathname))) {
+    if (req.method === "GET") {
+      reply(res, 200, await service.getArticleWithJobs(userId, m[1]));
+      return true;
+    }
+    if (req.method === "PATCH") {
+      reply(
+        res,
+        200,
+        await studio.upsertArticle(userId, {
+          ...(await body(req)),
+          id: m[1],
+        }),
+      );
+      return true;
+    }
+    if (req.method === "DELETE") {
+      reply(res, 200, await studio.deleteArticle(userId, m[1]));
+      return true;
+    }
+  }
+
+  // ---- Cloud TTS (Alibaba Cloud Bailian CosyVoice) ----
+  if (url.pathname === "/api/tts/status" && req.method === "GET") {
+    const personaId = url.searchParams.get("personaId") || undefined;
+    reply(res, 200, await service.getTtsStatus(userId, personaId));
+    return true;
+  }
+  if (url.pathname === "/api/tts/voices" && req.method === "GET") {
+    const prefix = url.searchParams.get("prefix") || undefined;
+    const pageIndex = url.searchParams.has("pageIndex")
+      ? Number(url.searchParams.get("pageIndex"))
+      : undefined;
+    const pageSize = url.searchParams.has("pageSize")
+      ? Number(url.searchParams.get("pageSize"))
+      : undefined;
+    reply(res, 200, await service.listTtsVoices({ prefix, pageIndex, pageSize }));
+    return true;
+  }
+  if (url.pathname === "/api/tts/voices/clone" && req.method === "POST") {
+    reply(res, 201, await service.cloneTtsVoice(userId, await body(req)));
+    return true;
+  }
+  if (
+    (m = /^\/api\/tts\/voices\/([^/]+)$/.exec(url.pathname)) &&
+    req.method === "DELETE"
+  ) {
+    reply(
+      res,
+      200,
+      await service.deleteTtsVoice(userId, decodeURIComponent(m[1])),
+    );
+    return true;
+  }
+  if (url.pathname === "/api/tts/synthesize" && req.method === "POST") {
+    reply(res, 200, await service.synthesizeTts(userId, await body(req)));
+    return true;
+  }
+  if (
+    (m = /^\/api\/tts\/audio\/([^/]+)$/.exec(url.pathname)) &&
+    req.method === "GET"
+  ) {
+    const filename = decodeURIComponent(m[1]);
+    const filePath = service.getTtsAudioPath(filename);
+    const ext = path.extname(filename).toLowerCase();
+    const mime =
+      ext === ".mp3"
+        ? "audio/mpeg"
+        : ext === ".pcm"
+          ? "application/octet-stream"
+          : "audio/wav";
+    await streamLocalFile(req, res, filePath, mime);
+    return true;
   }
 
   reply(res, 404, { error: "API route not found" });

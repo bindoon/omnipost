@@ -11,8 +11,8 @@ const rules = {
     Boolean(url.hash) ||
     (Boolean(url.search) &&
       !/^\?from=(?:creator_center|webapp)&tab=video$/.test(url.search)),
-  caption: "视频 · 在上传页预填预约",
-  automation: "assist",
+  caption: "视频 · 自动存草稿",
+  automation: "direct",
   copy: { video: { titleMax: 100 } },
   schedule: {
     openEditor: false,

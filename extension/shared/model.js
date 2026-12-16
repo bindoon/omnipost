@@ -494,9 +494,7 @@ export function canFillCurrent(platform, result, kind) {
   return (
     [undefined, "ready", "queued", "failed"].includes(state) ||
     (state === "needs_attention" &&
-      (isAssist(platform) ||
-        platform === "wechat" ||
-        (platform === "x" && kind === "video")))
+      (isAssist(platform) || platform === "wechat" || kind === "video"))
   );
 }
 export function retryable(result) {

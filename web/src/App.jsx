@@ -20,11 +20,13 @@ import {
 import {
   AppstoreOutlined,
   ArrowLeftOutlined,
+  FileTextOutlined,
   PlusOutlined,
   SendOutlined,
 } from "@ant-design/icons";
 import { api, isJobActive } from "./api.js";
 import { ProjectsPage } from "./pages/ProjectsPage.jsx";
+import { ArticlesPage } from "./pages/ArticlesPage.jsx";
 import { PersonaSettingsPage } from "./pages/PersonaSettingsPage.jsx";
 import { PublishQueuePage } from "./pages/PublishQueuePage.jsx";
 
@@ -39,6 +41,7 @@ export function App() {
   const [health, setHealth] = useState(null);
   const [persona, setPersona] = useState(null);
   const [projects, setProjects] = useState([]);
+  const [articles, setArticles] = useState([]);
   const [jobs, setJobs] = useState([]);
 
   const [newProjOpen, setNewProjOpen] = useState(false);
@@ -46,15 +49,17 @@ export function App() {
   const [newProjSlug, setNewProjSlug] = useState("");
 
   const loadAll = useCallback(async () => {
-    const [h, p, projData, jobsData] = await Promise.all([
+    const [h, p, projData, artData, jobsData] = await Promise.all([
       api("/health"),
       api("/api/personas/default"),
       api("/api/projects?personaId=default"),
+      api("/api/articles?personaId=default").catch(() => ({ articles: [] })),
       api("/jobs"),
     ]);
     setHealth(h);
     setPersona(p);
     setProjects(projData.projects || []);
+    setArticles(artData.articles || []);
     setJobs(
       (jobsData.jobs || []).sort((a, b) =>
         String(b.createdAt || "").localeCompare(String(a.createdAt || "")),
@@ -94,7 +99,14 @@ export function App() {
 
   const isPersona = location.pathname.startsWith("/persona");
   const isQueue = location.pathname.startsWith("/queue");
-  const activeMenuKey = isQueue ? "queue" : isPersona ? "" : "projects";
+  const isArticles = location.pathname.startsWith("/articles");
+  const activeMenuKey = isQueue
+    ? "queue"
+    : isArticles
+      ? "articles"
+      : isPersona
+        ? ""
+        : "projects";
   const currentProjectSlug = location.pathname.startsWith("/projects/")
     ? decodeURIComponent(location.pathname.split("/")[2] || "")
     : projects[0]?.slug || "";
@@ -145,6 +157,7 @@ export function App() {
           selectedKeys={activeMenuKey ? [activeMenuKey] : []}
           onClick={({ key }) => {
             if (key === "queue") navigate("/queue");
+            else if (key === "articles") navigate("/articles");
             else if (projects[0])
               navigate(`/projects/${encodeURIComponent(projects[0].slug)}`);
             else navigate("/projects");
@@ -153,7 +166,21 @@ export function App() {
             {
               key: "projects",
               icon: <AppstoreOutlined />,
-              label: "项目与分集",
+              label: "视频系列",
+            },
+            {
+              key: "articles",
+              icon: <FileTextOutlined />,
+              label: (
+                <div className="flex items-center justify-between">
+                  <span>公众号文章</span>
+                  {articles.length ? (
+                    <span className="rounded-full bg-black/5 px-1.5 text-[11px] text-neutral-500">
+                      {articles.length}
+                    </span>
+                  ) : null}
+                </div>
+              ),
             },
             {
               key: "queue",
@@ -189,7 +216,8 @@ export function App() {
           </div>
           <div className="flex-1 space-y-0.5 overflow-y-auto">
             {projects.map((p) => {
-              const selected = !isQueue && !isPersona && p.slug === currentProjectSlug;
+              const selected =
+                !isQueue && !isPersona && !isArticles && p.slug === currentProjectSlug;
               return (
                 <button
                   key={p.id}
@@ -252,13 +280,22 @@ export function App() {
                   全局品味、规范文档与多渠道配置
                 </span>
               </>
+            ) : isArticles ? (
+              <>
+                <span className="text-[15px] font-semibold text-neutral-900">
+                  公众号文章
+                </span>
+                <span className="text-xs text-neutral-400">
+                  参考人设规范写作 · 仅发布至微信公众号
+                </span>
+              </>
             ) : isQueue ? (
               <span className="text-[15px] font-semibold text-neutral-900">
                 发布与定时队列
               </span>
             ) : (
               <span className="text-xs text-neutral-400">
-                创作中台 · 工作区
+                创作中台 · 视频系列工作区
               </span>
             )}
           </div>
@@ -390,6 +427,30 @@ export function App() {
                 path="/persona/:personaTab/:docSlug"
                 element={
                   <PersonaSettingsPage
+                    persona={persona}
+                    health={health}
+                    onReloadAll={loadAll}
+                  />
+                }
+              />
+              <Route
+                path="/articles"
+                element={
+                  <ArticlesPage
+                    articles={articles}
+                    projects={projects}
+                    persona={persona}
+                    health={health}
+                    onReloadAll={loadAll}
+                  />
+                }
+              />
+              <Route
+                path="/articles/:articleId"
+                element={
+                  <ArticlesPage
+                    articles={articles}
+                    projects={projects}
                     persona={persona}
                     health={health}
                     onReloadAll={loadAll}

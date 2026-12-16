@@ -155,6 +155,16 @@ export function BrandKitPanel({
   const [vcNote, setVcNote] = useState("");
   const [savingVoice, setSavingVoice] = useState(false);
 
+  // Alibaba Cloud Bailian CosyVoice cloud TTS state
+  const [ttsStatus, setTtsStatus] = useState(null);
+  const [ttsModel, setTtsModel] = useState("cosyvoice-v3.5-plus");
+  const [ttsCloning, setTtsCloning] = useState(false);
+  const [ttsSampleText, setTtsSampleText] = useState(
+    "一切有为法，如梦幻泡影。我们用云端复刻音色试听一下自然语速与停顿。",
+  );
+  const [ttsSynthesizing, setTtsSynthesizing] = useState(false);
+  const [ttsResult, setTtsResult] = useState(null);
+
   useEffect(() => {
     if (!previewAsset) return;
     const ptype = detectPreviewType(previewAsset);
@@ -187,8 +197,68 @@ export function BrandKitPanel({
         cfg.note ||
           "以原声自然语速（1.0x）和 EP04 节奏为全局基准；严禁在 index-voice-controls.json 中使用超过 1.05 的 duration_factor 拉慢语速。",
       );
+      setTtsModel(cfg.cosyVoiceModel || "cosyvoice-v3.5-plus");
+      setTtsResult(null);
+      if (scope === "persona" && previewAsset.kind === "voice") {
+        api("/api/tts/status")
+          .then((st) => {
+            setTtsStatus(st);
+            if (st?.activeModel) setTtsModel(st.activeModel);
+          })
+          .catch(() => setTtsStatus(null));
+      }
     }
-  }, [previewAsset, voiceConfig]);
+  }, [previewAsset, voiceConfig, scope]);
+
+  async function handleCloneCosyVoice() {
+    if (!previewAsset) return;
+    setTtsCloning(true);
+    try {
+      const res = await api("/api/tts/voices/clone", "POST", {
+        assetId: previewAsset.id,
+        model: ttsModel,
+        saveToPersona: true,
+      });
+      message.success(
+        res.cached
+          ? `已命中缓存音色：${res.voiceId}`
+          : `云端音色复刻完成：${res.voiceId}`,
+      );
+      const st = await api("/api/tts/status").catch(() => null);
+      if (st) setTtsStatus(st);
+      await onChanged?.();
+    } catch (err) {
+      message.error(err.message);
+    } finally {
+      setTtsCloning(false);
+    }
+  }
+
+  async function handleSynthesizePreview() {
+    if (!previewAsset) return;
+    if (!ttsSampleText.trim()) return message.warning("请输入试听文本");
+    setTtsSynthesizing(true);
+    try {
+      const res = await api("/api/tts/synthesize", "POST", {
+        text: ttsSampleText.trim(),
+        assetId: previewAsset.id,
+        model: ttsModel,
+        rate: Number(vcSpeedRate) || 1.0,
+        saveToPersona: true,
+      });
+      setTtsResult(res);
+      message.success(
+        `云端合成完成（${res.durationSeconds ?? "-"}s · ${res.charsPerSec ?? "-"} 字/秒）`,
+      );
+      const st = await api("/api/tts/status").catch(() => null);
+      if (st) setTtsStatus(st);
+      await onChanged?.();
+    } catch (err) {
+      message.error(err.message);
+    } finally {
+      setTtsSynthesizing(false);
+    }
+  }
 
   useEffect(() => {
     if (modalAudioRef.current) {
@@ -948,6 +1018,122 @@ export function BrandKitPanel({
                         placeholder="如：禁止使用 duration_factor > 1.05 拉慢语速"
                       />
                     </div>
+                  </div>
+                </div>
+              ) : null}
+
+              {scope === "persona" && previewAsset.kind === "voice" ? (
+                <div className="rounded-xl border border-neutral-200 bg-white p-4">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-2 text-sm font-semibold text-neutral-900">
+                        <span>阿里云百炼 CosyVoice 云端配音</span>
+                        <Tag
+                          color={ttsStatus?.configured ? "green" : "orange"}
+                          className="!m-0 !text-[11px]"
+                        >
+                          {ttsStatus?.configured
+                            ? `已配置 · ${ttsStatus.region === "singapore" ? "新加坡" : "北京"}`
+                            : "未配置 DASHSCOPE_API_KEY"}
+                        </Tag>
+                      </div>
+                      <div className="text-xs text-neutral-500">
+                        替代本地 IndexTTS-2.5：一次复刻保存 voice_id，跨机器通过 MCP 直接输入文本出配音。
+                      </div>
+                    </div>
+                    <Space size={6}>
+                      <Select
+                        size="small"
+                        value={ttsModel}
+                        onChange={setTtsModel}
+                        className="w-44"
+                        options={(
+                          ttsStatus?.models || [
+                            "cosyvoice-v3.5-plus",
+                            "cosyvoice-v3.5-flash",
+                            "cosyvoice-v3-flash",
+                          ]
+                        ).map((m) => ({ value: m, label: m }))}
+                      />
+                      <Button
+                        size="small"
+                        type="primary"
+                        loading={ttsCloning}
+                        disabled={!ttsStatus?.configured}
+                        onClick={handleCloneCosyVoice}
+                      >
+                        复刻云端音色
+                      </Button>
+                    </Space>
+                  </div>
+
+                  {ttsStatus?.activeVoiceId || voiceConfig?.cosyVoiceId ? (
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs">
+                      <span className="text-emerald-800">
+                        当前已绑定云端音色：
+                        <code className="ml-1 rounded bg-white px-1.5 py-0.5 font-mono text-[11px] text-emerald-900">
+                          {ttsStatus?.activeVoiceId || voiceConfig?.cosyVoiceId}
+                        </code>
+                      </span>
+                      <span className="text-emerald-700">
+                        模型：{ttsStatus?.activeModel || voiceConfig?.cosyVoiceModel || ttsModel}
+                      </span>
+                    </div>
+                  ) : null}
+
+                  <div className="space-y-2">
+                    <div className="flex items-center gap-2">
+                      <Input
+                        size="small"
+                        value={ttsSampleText}
+                        onChange={(e) => setTtsSampleText(e.target.value)}
+                        placeholder="输入一句口播稿测试云端合成效果（自动应用正音词库）..."
+                      />
+                      <Button
+                        size="small"
+                        loading={ttsSynthesizing}
+                        disabled={!ttsStatus?.configured}
+                        onClick={handleSynthesizePreview}
+                      >
+                        云端试听
+                      </Button>
+                    </div>
+                    {ttsResult?.audioUrl ? (
+                      <div className="rounded-lg border border-neutral-200 bg-neutral-50 p-2.5">
+                        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-neutral-600">
+                          <span>
+                            时长 {ttsResult.durationSeconds ?? "-"}s · {ttsResult.charCount} 字 · 实测{" "}
+                            <strong>{ttsResult.charsPerSec ?? "-"} 字/秒</strong>
+                            {ttsResult.usedSsml ? " · 已启用 SSML 正音" : ""}
+                          </span>
+                          <Tag
+                            color={
+                              ttsResult.speechRateBenchmark?.status === "ok"
+                                ? "green"
+                                : ttsResult.speechRateBenchmark?.status === "too_slow"
+                                  ? "red"
+                                  : "gold"
+                            }
+                            className="!m-0 !text-[10px]"
+                          >
+                            {ttsResult.speechRateBenchmark?.status === "ok"
+                              ? "语速达标"
+                              : ttsResult.speechRateBenchmark?.status === "too_slow"
+                                ? "偏慢"
+                                : ttsResult.speechRateBenchmark?.status === "too_fast"
+                                  ? "偏快"
+                                  : "已合成"}
+                          </Tag>
+                        </div>
+                        <audio
+                          key={ttsResult.audioUrl}
+                          src={ttsResult.audioUrl}
+                          controls
+                          autoPlay
+                          className="h-8 w-full"
+                        />
+                      </div>
+                    ) : null}
                   </div>
                 </div>
               ) : null}

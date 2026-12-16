@@ -158,7 +158,7 @@ export function PublishQueuePage({ jobs = [], health, onReloadAll }) {
                     <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-neutral-900">
                       <span>{j.title || j.id}</span>
                       <span className="text-xs font-normal text-neutral-400">
-                        ({j.kind}
+                        ({j.kind === "article" ? "公众号文章" : j.kind === "video" ? "视频" : j.kind}
                         {j.schedule?.at
                           ? ` · 平台定时 ${j.schedule.at.slice(0, 16).replace("T", " ")}`
                           : " · 立即推送"}
