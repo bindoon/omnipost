@@ -773,25 +773,70 @@ export const MCP_TOOLS = [
     },
   },
 
+  // ---- Asset Upload & Sync (two-step flow like ruyi/Lingce: upload-intent -> PUT -> complete -> use assetId) ----
+  {
+    name: "omnipost_create_asset_upload_intent",
+    description:
+      "Step 1 of two-step asset upload/sync (recommended before calling omnipost_tts_synthesize when the reference audio is not yet in Omnipost). Supports SHA-256 deduplication: returns mode='existing' with assetId if identical bytes already exist, or mode='upload' with uploadUrl + uploadHeaders for binary HTTP PUT.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        fileName: { type: "string", description: "Original filename (e.g. 'qianchen-voice.m4a')." },
+        mimeType: { type: "string", description: "MIME type (e.g. 'audio/mp4', 'audio/wav', 'audio/mpeg')." },
+        fileSize: { type: "number", description: "File size in bytes." },
+        contentHash: { type: "string", description: "Optional SHA-256 hex digest for instant deduplication." },
+        kind: {
+          type: "string",
+          enum: ["voice", "model_3d", "sfx", "intro", "outro", "reference_video", "image", "other"],
+          description: "Asset category (default 'voice').",
+        },
+        scope: {
+          type: "string",
+          enum: ["persona", "project"],
+          description: "Target scope (default 'persona').",
+        },
+        scopeId: { type: "string", description: "Optional personaId or projectId/slug." },
+        name: { type: "string", description: "Optional readable asset name." },
+        usageNote: { type: "string", description: "Optional usage instructions." },
+      },
+      required: ["fileName"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "omnipost_complete_asset_upload",
+    description:
+      "Step 2 of two-step asset upload/sync: confirm that binary HTTP PUT to uploadUrl finished, and mark the asset ready in Omnipost Brand Kit. Returns assetId ready to pass to omnipost_tts_synthesize or omnipost_tts_clone_voice.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        assetId: { type: "string", description: "Asset ID returned by omnipost_create_asset_upload_intent." },
+        etag: { type: "string", description: "Optional ETag returned by PUT uploadUrl." },
+      },
+      required: ["assetId"],
+      additionalProperties: false,
+    },
+  },
+
   // ---- Cloud TTS (Alibaba Cloud Bailian CosyVoice voice cloning & synthesis) ----
   {
     name: "omnipost_tts_clone_voice",
     description:
-      "Clone a custom CosyVoice voice on Alibaba Cloud Bailian (Model Studio) from a local reference audio file (audioPath), an Omnipost Brand Kit voice asset (assetId), or a public audioUrl. Automatically caches voiceId by audio SHA-256 + model and saves it to Persona voiceConfig for reuse across machines.",
+      "Clone a custom CosyVoice voice on Alibaba Cloud Bailian (Model Studio) from a synced Brand Kit assetId (recommended), local audioPath, or public audioUrl. Automatically caches voiceId by audio SHA-256 + model and saves it to Persona voiceConfig for reuse across machines.",
     inputSchema: {
       type: "object",
       properties: {
-        audioPath: {
-          type: "string",
-          description: "Absolute local path to a clean 10-20s reference voice file (.wav/.mp3/.m4a, <=10MB).",
-        },
         assetId: {
           type: "string",
-          description: "Optional Omnipost Brand Kit voice asset ID (alternative to audioPath).",
+          description: "Omnipost Brand Kit voice asset ID (from omnipost_complete_asset_upload or existing assets).",
+        },
+        audioPath: {
+          type: "string",
+          description: "Optional local path (absolute or ~/...) when calling on the same machine as the Omnipost server.",
         },
         audioUrl: {
           type: "string",
-          description: "Optional publicly accessible audio URL (alternative to audioPath).",
+          description: "Optional publicly accessible audio URL.",
         },
         model: {
           type: "string",
@@ -899,13 +944,13 @@ export const MCP_TOOLS = [
           type: "string",
           description: "Optional explicit CosyVoice voice_id. Omit to use Persona default or auto-clone from audioPath/assetId.",
         },
-        audioPath: {
-          type: "string",
-          description: "Optional absolute path to reference voice audio; auto-clones once and reuses cached voiceId.",
-        },
         assetId: {
           type: "string",
-          description: "Optional Omnipost Brand Kit voice asset ID; auto-clones once and reuses cached voiceId.",
+          description: "Synced Omnipost Brand Kit voice asset ID (recommended: obtained via omnipost_create_asset_upload_intent + PUT + omnipost_complete_asset_upload). Auto-clones once and reuses cached voiceId.",
+        },
+        audioPath: {
+          type: "string",
+          description: "Optional local path (absolute or ~/...) when calling on the same machine as the Omnipost server; auto-clones once and reuses cached voiceId.",
         },
         audioUrl: {
           type: "string",
@@ -958,7 +1003,11 @@ export const MCP_TOOLS = [
         },
         saveToPersona: {
           type: "boolean",
-          description: "When auto-cloning from audioPath/assetId, also save as Persona default voice (default false).",
+          description: "When auto-cloning from audioPath/assetId, also save the cloned voiceId as Persona default voice (default false). Does NOT store generated audio files in Persona assets.",
+        },
+        saveAsProjectAsset: {
+          type: "boolean",
+          description: "Optional: also register generated audio files into Project assets (requires 'project'). Never stores generated audio in Persona assets.",
         },
         personaId: { type: "string", description: "Optional persona ID." },
       },
@@ -1147,6 +1196,12 @@ export function createMcpHandler(service) {
       case "omnipost_delete_job":
         return service.deleteJob(args.id);
 
+      // ---- Asset Upload & Sync tools ----
+      case "omnipost_create_asset_upload_intent":
+        return await service.createAssetUploadIntent(userId, args);
+      case "omnipost_complete_asset_upload":
+        return await service.completeAssetUpload(userId, args);
+
       // ---- Cloud TTS tools ----
       case "omnipost_tts_clone_voice":
         return await service.cloneTtsVoice(userId, args);
@@ -1199,6 +1254,8 @@ export function createMcpHandler(service) {
           protocolVersion,
           capabilities: { tools: {} },
           serverInfo: { name: "omnipost", version: "0.2.0" },
+          instructions:
+            "Asset & TTS rules: (1) Persona-level Brand Kit assets (scope='persona') are strictly for cross-series reusable items (reference voice, fixed intro/outro, global SFX). Never register generated episode/TTS audio into persona assets. (2) If a reference audio file is not yet in Omnipost, use the two-step upload flow: omnipost_create_asset_upload_intent (supports SHA-256 dedup) -> HTTP PUT binary to uploadUrl -> omnipost_complete_asset_upload -> pass assetId to omnipost_tts_synthesize. (3) omnipost_tts_synthesize automatically stores generated audio under tts-output/<project|general>/ (never persona) and returns direct downloadUrl (and manifestUrl for batch segments) when OSS is enabled.",
         },
       };
     }

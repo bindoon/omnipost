@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { WebSocket } from "ws";
@@ -83,6 +84,31 @@ export function sanitizePrefix(raw = "omni") {
     .replace(/[^a-z0-9]/g, "")
     .slice(0, 10);
   return clean || "omni";
+}
+
+export function fixWavHeader(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 44) return buffer;
+  if (
+    buffer.toString("ascii", 0, 4) !== "RIFF" ||
+    buffer.toString("ascii", 8, 12) !== "WAVE"
+  ) {
+    return buffer;
+  }
+  // DashScope streaming WAV emits placeholder sizes (e.g. 0x7FFFFFFF / ~1B frames).
+  buffer.writeUInt32LE(buffer.length - 8, 4);
+  let offset = 12;
+  while (offset + 8 <= buffer.length) {
+    const chunkId = buffer.toString("ascii", offset, offset + 4);
+    const chunkSize = buffer.readUInt32LE(offset + 4);
+    const chunkStart = offset + 8;
+    if (chunkId === "data") {
+      buffer.writeUInt32LE(Math.max(0, buffer.length - chunkStart), offset + 4);
+      break;
+    }
+    if (chunkSize === 0 && chunkId !== "LIST") break;
+    offset = chunkStart + chunkSize + (chunkSize % 2);
+  }
+  return buffer;
 }
 
 export function parseWavDurationSeconds(buffer) {
@@ -255,28 +281,114 @@ export function applyPronunciationLexicon(
   };
 }
 
-export async function encodeAudioFileToDataUri(filePath) {
-  if (!filePath || !path.isAbsolute(filePath)) {
-    throw new Error("参考音频必须提供本地绝对路径");
+const EXT_BY_AUDIO_MIME = {
+  "audio/wav": ".wav",
+  "audio/x-wav": ".wav",
+  "audio/mpeg": ".mp3",
+  "audio/mp3": ".mp3",
+  "audio/mp4": ".m4a",
+  "audio/x-m4a": ".m4a",
+  "audio/ogg": ".ogg",
+  "audio/flac": ".flac",
+  "audio/aac": ".aac",
+};
+
+export function inferAudioMimeType(fileNameOrPath = "", explicitMime = "") {
+  const cleanMime = String(explicitMime || "").trim().toLowerCase();
+  if (cleanMime && cleanMime.startsWith("audio/")) return cleanMime;
+  const ext = path.extname(String(fileNameOrPath || "")).toLowerCase();
+  return AUDIO_MIME_BY_EXT[ext] || "audio/wav";
+}
+
+export function expandLocalPath(rawPath) {
+  const trimmed = String(rawPath || "").trim();
+  if (!trimmed) return "";
+  if (trimmed === "~" || trimmed.startsWith("~/")) {
+    return path.join(os.homedir(), trimmed.slice(2));
   }
-  const st = await fs.stat(filePath).catch(() => null);
+  return trimmed;
+}
+
+export function decodeAudioUpload({
+  audioBase64,
+  audioDataUri,
+  audioMimeType,
+  audioFileName,
+} = {}) {
+  let rawBase64 = "";
+  let mimeType = "";
+  const uri = String(audioDataUri || "").trim();
+  if (uri) {
+    const m = /^data:([^;,]+);base64,([\s\S]+)$/i.exec(uri);
+    if (!m) {
+      throw new Error("audioDataUri 格式无效，应为 data:audio/<type>;base64,...");
+    }
+    mimeType = m[1].trim().toLowerCase();
+    rawBase64 = m[2].replace(/\s+/g, "");
+  } else if (audioBase64) {
+    const trimmed = String(audioBase64).trim();
+    const m = /^data:([^;,]+);base64,([\s\S]+)$/i.exec(trimmed);
+    if (m) {
+      mimeType = m[1].trim().toLowerCase();
+      rawBase64 = m[2].replace(/\s+/g, "");
+    } else {
+      mimeType = inferAudioMimeType(audioFileName, audioMimeType);
+      rawBase64 = trimmed.replace(/\s+/g, "");
+    }
+  } else {
+    throw new Error("请提供 audioBase64 或 audioDataUri");
+  }
+
+  if (!rawBase64) {
+    throw new Error("上传的参考音频 Base64 内容为空");
+  }
+  const buffer = Buffer.from(rawBase64, "base64");
+  if (!buffer.length) {
+    throw new Error("上传的参考音频解码后为空");
+  }
+  if (buffer.length > MAX_PROMPT_AUDIO_BYTES) {
+    throw new Error(
+      `参考音频超过 10MB 限制（当前 ${(buffer.length / (1024 * 1024)).toFixed(2)} MB），请裁剪为 10～20 秒清晰干声`,
+    );
+  }
+  const resolvedMime = inferAudioMimeType(audioFileName, mimeType || audioMimeType);
+  const ext = EXT_BY_AUDIO_MIME[resolvedMime] || ".wav";
+  const fileName = String(audioFileName || "").trim() || `uploaded-voice${ext}`;
+  const sha256 = crypto.createHash("sha256").update(buffer).digest("hex");
+  const dataUri = `data:${resolvedMime};base64,${buffer.toString("base64")}`;
+  return { buffer, dataUri, sha256, byteSize: buffer.length, mimeType: resolvedMime, fileName };
+}
+
+export async function encodeAudioFileToDataUri(filePath) {
+  const expanded = expandLocalPath(filePath);
+  if (!expanded || !path.isAbsolute(expanded)) {
+    throw new Error("参考音频必须提供本地绝对路径（支持 ~/ 开头）");
+  }
+  const st = await fs.stat(expanded).catch(() => null);
   if (!st?.isFile()) {
-    throw new Error("参考音频文件不存在：" + filePath);
+    throw new Error("参考音频文件不存在：" + expanded);
   }
   if (st.size === 0) {
-    throw new Error("参考音频文件为空：" + filePath);
+    throw new Error("参考音频文件为空：" + expanded);
   }
   if (st.size > MAX_PROMPT_AUDIO_BYTES) {
     throw new Error(
       `参考音频超过 10MB 限制（当前 ${(st.size / (1024 * 1024)).toFixed(2)} MB），请裁剪为 10～20 秒清晰干声`,
     );
   }
-  const buf = await fs.readFile(filePath);
-  const ext = path.extname(filePath).toLowerCase();
-  const mimeType = AUDIO_MIME_BY_EXT[ext] || "audio/wav";
-  const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
-  const dataUri = `data:${mimeType};base64,${buf.toString("base64")}`;
-  return { dataUri, sha256, byteSize: buf.length, mimeType };
+  const buffer = await fs.readFile(expanded);
+  const mimeType = inferAudioMimeType(expanded);
+  const sha256 = crypto.createHash("sha256").update(buffer).digest("hex");
+  const dataUri = `data:${mimeType};base64,${buffer.toString("base64")}`;
+  return {
+    buffer,
+    dataUri,
+    sha256,
+    byteSize: buffer.length,
+    mimeType,
+    fileName: path.basename(expanded),
+    filePath: expanded,
+  };
 }
 
 function splitPlainTextChunks(text, maxLen = 800) {
@@ -681,6 +793,9 @@ export function createCosyVoiceClient(configOverrides = {}) {
     const audioBuffer = Buffer.concat(audioChunks);
     if (!audioBuffer.length) {
       throw new Error("CosyVoice 合成完成但未返回音频数据");
+    }
+    if (format === "wav") {
+      fixWavHeader(audioBuffer);
     }
     const durationSeconds =
       format === "wav" ? parseWavDurationSeconds(audioBuffer) : null;

@@ -308,6 +308,22 @@ export async function handleStudioRoute(
   }
 
   // ---- Brand Kit Assets ----
+  if (url.pathname === "/api/assets/upload-intents" && req.method === "POST") {
+    reply(res, 200, await service.createAssetUploadIntent(userId, await body(req)));
+    return true;
+  }
+  if (
+    (m = /^\/api\/assets\/upload-content\/([\w-]+)$/.exec(url.pathname)) &&
+    req.method === "PUT"
+  ) {
+    const buffer = await readBinaryBody(req);
+    reply(res, 200, await service.uploadAssetContent(userId, m[1], buffer));
+    return true;
+  }
+  if (url.pathname === "/api/assets/upload-complete" && req.method === "POST") {
+    reply(res, 200, await service.completeAssetUpload(userId, await body(req)));
+    return true;
+  }
   if (url.pathname === "/api/assets" && req.method === "GET") {
     const scope = url.searchParams.get("scope") || undefined;
     const scopeId = url.searchParams.get("scopeId") || undefined;

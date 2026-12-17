@@ -94,6 +94,24 @@ export function createStorageProvider(options = {}) {
     return client.signatureUrl(objectKey, { expires: ttl });
   }
 
+  function getSignedUploadUrl(objectKey, { mimeType, ttl = 600 } = {}) {
+    if (!client) throw new Error("阿里云 OSS 未配置");
+    const opts = { method: "PUT", expires: ttl };
+    if (mimeType) opts["Content-Type"] = mimeType;
+    return client.signatureUrl(objectKey, opts);
+  }
+
+  async function headObject(objectKey) {
+    if (!client) throw new Error("阿里云 OSS 未配置");
+    const res = await client.head(objectKey);
+    const headers = res?.res?.headers || {};
+    return {
+      etag: String(headers.etag || "").replace(/^"|"$/g, ""),
+      byteSize: Number(headers["content-length"] || 0),
+      mimeType: String(headers["content-type"] || ""),
+    };
+  }
+
   async function ensureLocalFile(storageDriver, storageKey, preferredName = "media.bin") {
     if (storageDriver !== "oss") {
       return storageKey;
@@ -172,6 +190,8 @@ export function createStorageProvider(options = {}) {
     uploadLocalFile,
     uploadBuffer,
     getSignedUrl,
+    getSignedUploadUrl,
+    headObject,
     ensureLocalFile,
     downloadToPath,
   };

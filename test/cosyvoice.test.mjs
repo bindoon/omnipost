@@ -9,6 +9,7 @@ import {
   applyPronunciationLexicon,
   countSpokenChars,
   createCosyVoiceClient,
+  fixWavHeader,
   parseWavDurationSeconds,
   sanitizePrefix,
 } from "../bridge/cosyvoice.mjs";
@@ -39,10 +40,19 @@ function makeSilentWav(durationSec = 2, sampleRate = 24000) {
   return buf;
 }
 
-test("parseWavDurationSeconds, countSpokenChars, and sanitizePrefix", () => {
+test("parseWavDurationSeconds, fixWavHeader, countSpokenChars, and sanitizePrefix", () => {
   const wav = makeSilentWav(2.5, 24000);
   assert.equal(parseWavDurationSeconds(wav), 2.5);
   assert.equal(parseWavDurationSeconds(Buffer.from("not-wav")), null);
+
+  // Simulate DashScope streaming placeholder sizes (e.g. 0x7FFFFFFF)
+  const brokenWav = Buffer.from(wav);
+  brokenWav.writeUInt32LE(0x7fffffff, 4);
+  brokenWav.writeUInt32LE(0x7fffffff, 40);
+  fixWavHeader(brokenWav);
+  assert.equal(brokenWav.readUInt32LE(4), brokenWav.length - 8);
+  assert.equal(brokenWav.readUInt32LE(40), brokenWav.length - 44);
+  assert.equal(parseWavDurationSeconds(brokenWav), 2.5);
 
   assert.equal(countSpokenChars("金刚经：破幻见真！EP07"), 8);
   assert.equal(
@@ -264,6 +274,15 @@ test("bridge service + REST API auto-clones, caches voiceId, applies lexicon, an
     },
   };
 
+  const savedOssEnv = {
+    OSS_BUCKET: process.env.OSS_BUCKET,
+    OSS_ACCESS_KEY_ID: process.env.OSS_ACCESS_KEY_ID,
+    OSS_ACCESS_KEY_SECRET: process.env.OSS_ACCESS_KEY_SECRET,
+  };
+  process.env.OSS_BUCKET = "";
+  process.env.OSS_ACCESS_KEY_ID = "";
+  process.env.OSS_ACCESS_KEY_SECRET = "";
+
   const bridge = await startBridge({
     port: 0,
     dataDir: tmpDir,
@@ -388,8 +407,89 @@ test("bridge service + REST API auto-clones, caches voiceId, applies lexicon, an
     const manifest = JSON.parse(manifestRaw);
     assert.equal(manifest.segments.length, 2);
     assert.equal(manifest.segments[0].id, "seg-01");
+
+    // 6. Two-step asset sync (like ruyi/Lingce): upload-intent -> PUT binary -> complete -> use assetId
+    const crypto = await import("node:crypto");
+    const guestBuf = makeSilentWav(1.2, 24000);
+    const guestHash = crypto.createHash("sha256").update(guestBuf).digest("hex");
+
+    const intent1Call = await callMcp("tools/call", {
+      name: "omnipost_create_asset_upload_intent",
+      arguments: {
+        fileName: "guest-voice.wav",
+        mimeType: "audio/wav",
+        fileSize: guestBuf.length,
+        contentHash: guestHash,
+        kind: "voice",
+        scope: "persona",
+        scopeId: persona.id,
+        name: "嘉宾参考音色",
+      },
+    });
+    assert.equal(intent1Call.result.isError, undefined, JSON.stringify(intent1Call));
+    const intent1 = JSON.parse(intent1Call.result.content[0].text);
+    assert.equal(intent1.mode, "upload");
+    assert.equal(intent1.storageDriver, "local_fs");
+    assert.ok(intent1.uploadUrl.startsWith("/api/assets/upload-content/"));
+
+    const putRes = await fetch(`${baseUrl}${intent1.uploadUrl}`, {
+      method: "PUT",
+      headers: intent1.uploadHeaders,
+      body: guestBuf,
+    });
+    assert.equal(putRes.status, 200);
+    const putJson = await putRes.json();
+    assert.equal(putJson.ok, true);
+    assert.equal(putJson.etag, guestHash);
+
+    const completeCall = await callMcp("tools/call", {
+      name: "omnipost_complete_asset_upload",
+      arguments: { assetId: intent1.assetId, etag: putJson.etag },
+    });
+    assert.equal(completeCall.result.isError, undefined, JSON.stringify(completeCall));
+    const completed = JSON.parse(completeCall.result.content[0].text);
+    assert.equal(completed.status, "ready");
+    assert.ok(completed.assetId);
+
+    // 7. Re-submitting upload intent with same SHA-256 hits instant dedup (mode: "existing")
+    const intentDupCall = await callMcp("tools/call", {
+      name: "omnipost_create_asset_upload_intent",
+      arguments: {
+        fileName: "guest-voice-copy.wav",
+        mimeType: "audio/wav",
+        fileSize: guestBuf.length,
+        contentHash: guestHash,
+        kind: "voice",
+        scope: "persona",
+        scopeId: persona.id,
+      },
+    });
+    assert.equal(intentDupCall.result.isError, undefined);
+    const intentDup = JSON.parse(intentDupCall.result.content[0].text);
+    assert.equal(intentDup.mode, "existing");
+    assert.equal(intentDup.assetId, completed.assetId);
+    assert.equal(intentDup.uploadUrl, null);
+
+    // 8. Synthesize using the synced assetId (clean interface, triggers new clone)
+    const synth3Call = await callMcp("tools/call", {
+      name: "omnipost_tts_synthesize",
+      arguments: {
+        personaId: persona.id,
+        assetId: completed.assetId,
+        text: "先同步素材，再调用云端配音。",
+      },
+    });
+    assert.equal(synth3Call.result.isError, undefined, JSON.stringify(synth3Call));
+    const synth3 = JSON.parse(synth3Call.result.content[0].text);
+    assert.equal(cloneCalls, 2);
+    assert.equal(synth3.voiceId, "cosyvoice-mock-2");
+    assert.equal(synth3.voiceSource, "audio_cloned");
   } finally {
     await bridge.close();
     await fs.rm(tmpDir, { recursive: true, force: true });
+    for (const [k, v] of Object.entries(savedOssEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
 });

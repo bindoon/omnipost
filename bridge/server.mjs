@@ -38,6 +38,7 @@ import {
   applyPronunciationLexicon,
   countSpokenChars,
   createCosyVoiceClient,
+  decodeAudioUpload,
   encodeAudioFileToDataUri,
   sanitizePrefix,
 } from "./cosyvoice.mjs";
@@ -108,6 +109,7 @@ export async function startBridge({
   await fs.mkdir(jobsDir, { recursive: true });
   const jobs = new Map();
   const fingerprints = new Map();
+  const pendingAssetUploads = new Map();
 
   async function assetFingerprint(asset) {
     if (validSha256(asset.sha256)) return asset.sha256;
@@ -438,6 +440,167 @@ export async function startBridge({
       }
       return path.join(ttsDir, clean);
     },
+    async createAssetUploadIntent(userId, opts = {}) {
+      const scope = opts.scope === "project" ? "project" : "persona";
+      let scopeId = opts.scopeId;
+      if (scope === "persona") {
+        const persona = await Promise.resolve().then(() => studio.getPersona(userId, scopeId));
+        scopeId = persona.id;
+      } else {
+        const project = await Promise.resolve().then(() => studio.getProject(userId, scopeId));
+        scopeId = project.id;
+      }
+      const kind = String(opts.kind || "voice").trim() || "voice";
+      const fileName = String(opts.fileName || "").trim();
+      if (!fileName) throw httpError(400, "fileName 不能为空");
+      const mimeType = String(opts.mimeType || "application/octet-stream").trim();
+      const contentHash = String(opts.contentHash || "").trim().toLowerCase();
+      const fileSize = Number(opts.fileSize || 0);
+      const name = String(opts.name || path.basename(fileName, path.extname(fileName)) || fileName).trim();
+
+      if (contentHash) {
+        const existingAssets = await Promise.resolve().then(() => studio.listAssets(userId));
+        const hit = (existingAssets || []).find(
+          (a) => a.contentHash && a.contentHash.toLowerCase() === contentHash,
+        );
+        if (hit) {
+          return {
+            mode: "existing",
+            assetId: hit.id,
+            asset: hit,
+            status: "ready",
+            uploadUrl: null,
+            uploadHeaders: {},
+            expiresAt: null,
+          };
+        }
+      }
+
+      const assetId = crypto.randomUUID();
+      const ext = path.extname(fileName) || ".bin";
+      const hash8 = (contentHash || crypto.randomBytes(4).toString("hex")).slice(0, 8);
+      const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+
+      let storageDriver = "local_fs";
+      let storageKey = "";
+      let uploadUrl = "";
+      const uploadHeaders = { "Content-Type": mimeType };
+
+      if (studio.storage?.isOssEnabled?.()) {
+        storageDriver = "oss";
+        storageKey = studio.storage.buildAssetKey(userId, scope, scopeId, hash8, fileName);
+        uploadUrl = studio.storage.getSignedUploadUrl(storageKey, { mimeType, ttl: 600 });
+      } else {
+        const uploadDir = path.join(dataDir, "uploads", "asset");
+        await fs.mkdir(uploadDir, { recursive: true });
+        const safeBase =
+          path
+            .basename(fileName, ext)
+            .replace(/[^\p{L}\p{N}._-]+/gu, "-")
+            .replace(/^-+|-+$/g, "")
+            .slice(0, 48) || "asset";
+        storageKey = path.join(uploadDir, `${Date.now()}-${hash8}-${safeBase}${ext}`);
+        uploadUrl = `/api/assets/upload-content/${assetId}`;
+      }
+
+      pendingAssetUploads.set(assetId, {
+        assetId,
+        userId,
+        scope,
+        scopeId,
+        kind,
+        name,
+        fileName,
+        mimeType,
+        fileSize,
+        contentHash,
+        storageDriver,
+        storageKey,
+        usageNote: String(opts.usageNote || ""),
+        expiresAt,
+      });
+
+      return {
+        mode: "upload",
+        assetId,
+        status: "uploading",
+        storageDriver,
+        storageKey,
+        uploadUrl,
+        uploadHeaders,
+        expiresAt,
+        confirmMode: "complete",
+      };
+    },
+    async uploadAssetContent(userId, assetId, buffer) {
+      const intent = pendingAssetUploads.get(assetId);
+      if (!intent || intent.userId !== userId) {
+        throw httpError(404, "上传意图不存在或已过期");
+      }
+      if (intent.storageDriver !== "local_fs") {
+        throw httpError(400, "该素材已配置为 OSS 预签名直传，请直接 PUT 到 uploadUrl");
+      }
+      if (!Buffer.isBuffer(buffer) || !buffer.length) {
+        throw httpError(400, "上传文件内容为空");
+      }
+      await fs.mkdir(path.dirname(intent.storageKey), { recursive: true });
+      await fs.writeFile(intent.storageKey, buffer);
+      const etag = crypto.createHash("sha256").update(buffer).digest("hex");
+      intent.uploadedHash = etag;
+      intent.uploadedSize = buffer.length;
+      return { ok: true, assetId, etag, byteSize: buffer.length };
+    },
+    async completeAssetUpload(userId, opts = {}) {
+      const assetId = String(opts.assetId || "").trim();
+      if (!assetId) throw httpError(400, "assetId 不能为空");
+      const intent = pendingAssetUploads.get(assetId);
+      if (!intent || intent.userId !== userId) {
+        const existing = await Promise.resolve().then(() => studio.getAssetById(userId, assetId)).catch(() => null);
+        if (existing) {
+          return { ok: true, assetId: existing.id, asset: existing, status: "ready" };
+        }
+        throw httpError(404, "上传意图不存在或已过期");
+      }
+      let byteSize = intent.uploadedSize || intent.fileSize || 0;
+      let contentHash = intent.uploadedHash || intent.contentHash || "";
+      let mimeType = intent.mimeType;
+      if (intent.storageDriver === "local_fs") {
+        const st = await fs.stat(intent.storageKey).catch(() => null);
+        if (!st?.isFile() || st.size === 0) {
+          throw httpError(400, "本地上传文件尚未就绪，请先 PUT 上传二进制到 uploadUrl");
+        }
+        byteSize = st.size;
+        if (!contentHash) {
+          const buf = await fs.readFile(intent.storageKey);
+          contentHash = crypto.createHash("sha256").update(buf).digest("hex");
+        }
+      } else if (studio.storage?.headObject) {
+        const head = await studio.storage.headObject(intent.storageKey);
+        byteSize = head.byteSize || byteSize;
+        mimeType = head.mimeType || mimeType;
+      }
+
+      const asset = await studio.upsertAsset(userId, {
+        scope: intent.scope,
+        scopeId: intent.scopeId,
+        kind: intent.kind,
+        name: intent.name,
+        storageDriver: intent.storageDriver,
+        storageKey: intent.storageKey,
+        contentHash,
+        byteSize,
+        mimeType,
+        usageNote: intent.usageNote,
+      });
+      pendingAssetUploads.delete(assetId);
+      return {
+        ok: true,
+        assetId: asset.id,
+        asset,
+        status: "ready",
+        etag: opts.etag || contentHash || "",
+      };
+    },
     async getTtsStatus(userId, personaId) {
       const cfg = tts.getConfig();
       const persona = await Promise.resolve().then(() => studio.getPersona(userId, personaId)).catch(() => null);
@@ -461,11 +624,18 @@ export async function startBridge({
       ).trim();
       let resolvedAudioPath = opts.audioPath ? String(opts.audioPath).trim() : "";
       let resolvedAudioUrl = opts.audioUrl ? String(opts.audioUrl).trim() : "";
+      let resolvedAudioBase64 = opts.audioBase64 ? String(opts.audioBase64).trim() : "";
       let resolvedAudioDataUri = opts.audioDataUri ? String(opts.audioDataUri).trim() : "";
-      let sourceName = opts.sourceName || "";
+      let sourceName = String(opts.sourceName || opts.assetName || opts.audioFileName || "").trim();
       let resolvedAssetId = opts.assetId ? String(opts.assetId).trim() : "";
 
-      if (!resolvedAudioPath && !resolvedAudioUrl && !resolvedAudioDataUri && resolvedAssetId) {
+      if (
+        !resolvedAudioPath &&
+        !resolvedAudioUrl &&
+        !resolvedAudioBase64 &&
+        !resolvedAudioDataUri &&
+        resolvedAssetId
+      ) {
         const asset = await studio.getAssetById(userId, resolvedAssetId);
         if (!asset) throw httpError(404, "参考音色资产不存在");
         sourceName = sourceName || asset.name;
@@ -474,22 +644,96 @@ export async function startBridge({
             ? await studio.storage.ensureLocalFile("oss", asset.storageKey, asset.name || "voice.wav")
             : asset.storageKey;
       }
-      if (!resolvedAudioPath && !resolvedAudioUrl && !resolvedAudioDataUri) {
-        throw httpError(400, "请提供参考音频（audioPath / assetId / audioUrl）");
+      if (
+        !resolvedAudioPath &&
+        !resolvedAudioUrl &&
+        !resolvedAudioBase64 &&
+        !resolvedAudioDataUri
+      ) {
+        throw httpError(
+          400,
+          "请提供参考音频（audioPath / audioBase64 / audioDataUri / assetId / audioUrl）",
+        );
       }
 
       let audioSha256 = "";
+      let audioBuffer = null;
+      let audioMimeType = "";
+      let audioFileName = "";
       if (resolvedAudioPath) {
         const enc = await encodeAudioFileToDataUri(resolvedAudioPath);
         audioSha256 = enc.sha256;
         resolvedAudioDataUri = enc.dataUri;
-        sourceName = sourceName || path.basename(resolvedAudioPath);
+        audioBuffer = enc.buffer;
+        audioMimeType = enc.mimeType;
+        audioFileName = enc.fileName;
+        sourceName = sourceName || enc.fileName;
+      } else if (resolvedAudioBase64 || resolvedAudioDataUri) {
+        const dec = decodeAudioUpload({
+          audioBase64: resolvedAudioBase64,
+          audioDataUri: resolvedAudioDataUri,
+          audioMimeType: opts.audioMimeType,
+          audioFileName: opts.audioFileName || sourceName,
+        });
+        audioSha256 = dec.sha256;
+        resolvedAudioDataUri = dec.dataUri;
+        audioBuffer = dec.buffer;
+        audioMimeType = dec.mimeType;
+        audioFileName = dec.fileName;
+        sourceName = sourceName || dec.fileName;
       } else {
         audioSha256 = crypto
           .createHash("sha256")
-          .update(resolvedAudioDataUri || resolvedAudioUrl)
+          .update(resolvedAudioUrl)
           .digest("hex");
         sourceName = sourceName || "remote-audio";
+      }
+
+      if (opts.registerAsset && !resolvedAssetId && audioBuffer) {
+        const ext = path.extname(audioFileName || "") || ".wav";
+        const hash8 = audioSha256.slice(0, 8);
+        const safeFileName = audioFileName || `voice-${hash8}${ext}`;
+        let storageDriver = "local_fs";
+        let storageKey = "";
+        if (studio.storage?.isOssEnabled?.()) {
+          const objectKey = studio.storage.buildAssetKey(
+            userId,
+            "persona",
+            persona.id,
+            hash8,
+            safeFileName,
+          );
+          const uploaded = await studio.storage.uploadBuffer({
+            buffer: audioBuffer,
+            objectKey,
+            mimeType: audioMimeType || "audio/wav",
+          });
+          storageDriver = uploaded.storageDriver;
+          storageKey = uploaded.storageKey;
+        } else {
+          const uploadDir = path.join(dataDir, "uploads", "asset");
+          await fs.mkdir(uploadDir, { recursive: true });
+          const safeBase =
+            path
+              .basename(safeFileName, ext)
+              .replace(/[^\p{L}\p{N}._-]+/gu, "-")
+              .replace(/^-+|-+$/g, "")
+              .slice(0, 48) || "voice";
+          storageKey = path.join(uploadDir, `${Date.now()}-${hash8}-${safeBase}${ext}`);
+          await fs.writeFile(storageKey, audioBuffer);
+        }
+        const createdAsset = await studio.upsertAsset(userId, {
+          scope: "persona",
+          scopeId: persona.id,
+          kind: "voice",
+          name: String(opts.assetName || sourceName || safeFileName).trim(),
+          storageDriver,
+          storageKey,
+          mimeType: audioMimeType || "audio/wav",
+          byteSize: audioBuffer.length,
+          usageNote: "通过 MCP 上传的 CosyVoice 参考音色",
+        });
+        resolvedAssetId = createdAsset.id;
       }
 
       const cacheKey = `${audioSha256}:${targetModel}`;
@@ -505,6 +749,9 @@ export async function startBridge({
       if (cachedEntry?.voiceId) {
         voiceId = cachedEntry.voiceId;
         cached = true;
+        if (resolvedAssetId && !cachedEntry.assetId) {
+          cache[cacheKey] = { ...cachedEntry, assetId: resolvedAssetId };
+        }
       } else {
         const created = await tts.createVoice({
           audioDataUri: resolvedAudioDataUri || undefined,
@@ -559,6 +806,7 @@ export async function startBridge({
         cached,
         savedToPersona: saveToPersona,
         sourceName,
+        ...(resolvedAssetId ? { assetId: resolvedAssetId } : {}),
         requestId,
       };
     },
@@ -604,13 +852,26 @@ export async function startBridge({
       let clonedNow = false;
       let voiceSource = voiceId ? "explicit" : "";
 
-      if (!voiceId && (opts.audioPath || opts.assetId || opts.audioUrl || opts.audioDataUri)) {
+      let registeredAssetId = "";
+      if (
+        !voiceId &&
+        (opts.audioPath ||
+          opts.audioBase64 ||
+          opts.audioDataUri ||
+          opts.assetId ||
+          opts.audioUrl)
+      ) {
         const cloned = await service.cloneTtsVoice(userId, {
           personaId: persona.id,
           audioPath: opts.audioPath,
+          audioBase64: opts.audioBase64,
+          audioDataUri: opts.audioDataUri,
+          audioMimeType: opts.audioMimeType,
+          audioFileName: opts.audioFileName,
           assetId: opts.assetId,
           audioUrl: opts.audioUrl,
-          audioDataUri: opts.audioDataUri,
+          registerAsset: opts.registerAsset === true,
+          assetName: opts.assetName,
           model,
           prefix: opts.prefix,
           languageHints: opts.languageHints,
@@ -620,6 +881,7 @@ export async function startBridge({
         voiceId = cloned.voiceId;
         clonedNow = !cloned.cached;
         voiceSource = cloned.cached ? "audio_cache" : "audio_cloned";
+        registeredAssetId = cloned.assetId || "";
       }
       if (!voiceId && effectiveVc.cosyVoiceId) {
         voiceId = effectiveVc.cosyVoiceId;
@@ -681,11 +943,56 @@ export async function startBridge({
         return "ok";
       };
 
+      const ttsMime =
+        format === "mp3"
+          ? "audio/mpeg"
+          : format === "pcm"
+            ? "application/octet-stream"
+            : "audio/wav";
+      const projectSlug = projectCtx?.project?.slug || "general";
+      const ossEnabled = Boolean(studio.storage?.isOssEnabled?.());
+      const saveAsProjectAsset = Boolean(opts.saveAsProjectAsset && projectCtx?.project?.id);
+
+      async function publishTtsFile(buffer, { fileName, batchId, mimeType, localPath, segLabel }) {
+        let storageDriver = "local_fs";
+        let storageKey = localPath;
+        let downloadUrl = "";
+        let projectAssetId = "";
+        if (ossEnabled) {
+          const objectKey = `${studio.storage.prefix}/${userId}/tts-output/${projectSlug}/${batchId}/${fileName}`;
+          const uploaded = await studio.storage.uploadBuffer({
+            buffer,
+            objectKey,
+            mimeType,
+          });
+          storageDriver = uploaded.storageDriver;
+          storageKey = uploaded.storageKey;
+          downloadUrl = studio.storage.getSignedUrl(storageKey, 3600);
+        }
+        if (saveAsProjectAsset && mimeType.startsWith("audio/")) {
+          const createdAsset = await studio.upsertAsset(userId, {
+            scope: "project",
+            scopeId: projectCtx.project.id,
+            kind: "voice",
+            name: segLabel || fileName,
+            storageDriver,
+            storageKey,
+            mimeType,
+            byteSize: buffer.length,
+            contentHash: crypto.createHash("sha256").update(buffer).digest("hex"),
+            usageNote: `CosyVoice 合成音频（model=${model}）`,
+          });
+          projectAssetId = createdAsset.id;
+        }
+        return { storageDriver, storageKey, downloadUrl, projectAssetId };
+      }
+
       // 3. Batch segments mode (drop-in for videos-cut per-segment WAV pipeline)
       if (Array.isArray(opts.segments) && opts.segments.length > 0) {
+        const batchId = `batch-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
         const targetDir = opts.outputDir
           ? path.resolve(opts.outputDir)
-          : path.join(ttsDir, `batch-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`);
+          : path.join(ttsDir, batchId);
         await fs.mkdir(targetDir, { recursive: true });
         const outSegments = [];
         let totalDuration = 0;
@@ -715,11 +1022,20 @@ export async function startBridge({
             volume: Number(seg.volume ?? baseVolume),
             enableSsml: lex.usedSsml,
           });
+          const segFileName = `${segId}.${format}`;
           const outFile = seg.outputPath
             ? path.resolve(seg.outputPath)
-            : path.join(targetDir, `${segId}.${format}`);
+            : path.join(targetDir, segFileName);
           await fs.mkdir(path.dirname(outFile), { recursive: true });
           await fs.writeFile(outFile, res.audioBuffer);
+
+          const pub = await publishTtsFile(res.audioBuffer, {
+            fileName: segFileName,
+            batchId,
+            mimeType: ttsMime,
+            localPath: outFile,
+            segLabel: `${batchId}-${segId}`,
+          });
 
           const charCount = countSpokenChars(rawText);
           const dur = res.durationSeconds;
@@ -730,6 +1046,9 @@ export async function startBridge({
             id: segId,
             text: rawText,
             filePath: outFile,
+            ...(pub.downloadUrl ? { downloadUrl: pub.downloadUrl } : {}),
+            ...(pub.storageDriver === "oss" ? { storageKey: pub.storageKey } : {}),
+            ...(pub.projectAssetId ? { projectAssetId: pub.projectAssetId } : {}),
             byteSize: res.byteSize,
             durationSeconds: dur,
             charCount,
@@ -761,8 +1080,15 @@ export async function startBridge({
           createdAt: new Date().toISOString(),
           segments: outSegments,
         };
+        const manifestJson = JSON.stringify(manifest, null, 2) + "\n";
         const manifestPath = path.join(targetDir, "manifest.json");
-        await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+        await fs.writeFile(manifestPath, manifestJson, "utf8");
+        const manifestPub = await publishTtsFile(Buffer.from(manifestJson, "utf8"), {
+          fileName: "manifest.json",
+          batchId,
+          mimeType: "application/json",
+          localPath: manifestPath,
+        });
 
         return {
           ok: true,
@@ -771,8 +1097,10 @@ export async function startBridge({
           voiceSource,
           model,
           clonedNow,
+          ...(registeredAssetId ? { assetId: registeredAssetId } : {}),
           outputDir: targetDir,
           manifestPath,
+          ...(manifestPub.downloadUrl ? { manifestUrl: manifestPub.downloadUrl } : {}),
           ...manifest,
         };
       }
@@ -811,18 +1139,29 @@ export async function startBridge({
         enableSsml: lex.usedSsml,
       });
 
+      const singleBatchId = `single-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
       let outPath;
       let audioUrl = "";
+      let fileName;
       if (opts.outputPath) {
         outPath = path.resolve(opts.outputPath);
+        fileName = path.basename(outPath);
         await fs.mkdir(path.dirname(outPath), { recursive: true });
         await fs.writeFile(outPath, synth.audioBuffer);
       } else {
-        const fileName = `tts-${Date.now()}-${crypto.randomBytes(3).toString("hex")}.${format}`;
+        fileName = `tts-${Date.now()}-${crypto.randomBytes(3).toString("hex")}.${format}`;
         outPath = path.join(ttsDir, fileName);
         await fs.writeFile(outPath, synth.audioBuffer);
         audioUrl = `/api/tts/audio/${encodeURIComponent(fileName)}`;
       }
+
+      const pub = await publishTtsFile(synth.audioBuffer, {
+        fileName,
+        batchId: singleBatchId,
+        mimeType: ttsMime,
+        localPath: outPath,
+        segLabel: episodeMeta ? `${episodeMeta.title}-${fileName}` : fileName,
+      });
 
       const charCount = countSpokenChars(rawText);
       const dur = synth.durationSeconds;
@@ -835,11 +1174,15 @@ export async function startBridge({
         voiceSource,
         model,
         clonedNow,
+        ...(registeredAssetId ? { assetId: registeredAssetId } : {}),
         format,
         sampleRate,
         rate: baseRate,
         filePath: outPath,
         ...(audioUrl ? { audioUrl } : {}),
+        ...(pub.downloadUrl ? { downloadUrl: pub.downloadUrl } : {}),
+        ...(pub.storageDriver === "oss" ? { storageKey: pub.storageKey } : {}),
+        ...(pub.projectAssetId ? { projectAssetId: pub.projectAssetId } : {}),
         byteSize: synth.byteSize,
         durationSeconds: dur,
         charCount,
